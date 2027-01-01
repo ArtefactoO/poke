@@ -1,0 +1,11 @@
+{
+  "peek": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "../scripts/peek hook-stop --format agy --sync",
+        "timeout": 15
+      }
+    ]
+  }
+}

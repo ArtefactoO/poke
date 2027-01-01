@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/peek hook-stop --format claude --sync"
+          }
+        ]
+      }
+    ]
+  }
+}

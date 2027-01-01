@@ -1,0 +1,80 @@
+#!/bin/sh
+# Self-bootstrapping wrapper for peek (no manual install required).
+set -eu
+
+PEEK_REPO="${PEEK_REPO:-ArtefactoO/peek}"
+PEEK_VERSION="${PEEK_VERSION:-v0.1.0}"
+case "$PEEK_VERSION" in
+  *[!A-Za-z0-9.-]*) echo "peek wrapper: invalid PEEK_VERSION" >&2; exit 1 ;;
+esac
+case "$PEEK_REPO" in
+  *[!A-Za-z0-9._/-]*|./*|../*|*/.|*/..) echo "peek wrapper: invalid PEEK_REPO" >&2; exit 1 ;;
+esac
+if ! printf '%s\n' "$PEEK_VERSION" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+  echo "peek wrapper: invalid PEEK_VERSION" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$PEEK_REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+  echo "peek wrapper: invalid PEEK_REPO" >&2
+  exit 1
+fi
+# Escape underscores in components so the separator is unambiguous.
+cache_repo="$(printf '%s' "$PEEK_REPO" | sed 's/_/%5F/g; s|/|__|')"
+
+
+os="$(uname -s)"
+arch="$(uname -m)"
+case "${os}:${arch}" in
+  Darwin:arm64)  target="aarch64-apple-darwin" ;;
+  Darwin:x86_64) target="x86_64-apple-darwin" ;;
+  Linux:x86_64)  target="x86_64-unknown-linux-musl" ;;
+  Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-musl" ;;
+  *)
+    echo "peek wrapper: unsupported platform ${os}/${arch}" >&2
+    exit 1
+    ;;
+esac
+
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/peek/${cache_repo}/${PEEK_VERSION}/${target}"
+bin="${CACHE_BASE}/peek"
+if ! { [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ]; }; then
+  if [ -d "$bin" ]; then
+    echo "peek wrapper: invalid cache destination" >&2
+    exit 1
+  fi
+  mkdir -p "$CACHE_BASE"
+  archive="peek-${target}.tar.gz"
+  base_url="https://github.com/${PEEK_REPO}/releases/download/${PEEK_VERSION}"
+  tmp_dir="$(mktemp -d "${CACHE_BASE}/.dl.XXXXXX")"
+  trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+
+  curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+
+  expected="$(awk -v f="$archive" '{ sub(/^\*/, "", $2) } $2 == f { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"
+  if [ -z "$expected" ]; then
+    echo "peek wrapper: checksum for ${archive} not found in SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${tmp_dir}/${archive}" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "${tmp_dir}/${archive}" | awk '{print $1}')"
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "peek wrapper: checksum mismatch for ${archive}" >&2
+    exit 1
+  fi
+
+  tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir" peek
+  if ! { [ -f "${tmp_dir}/peek" ] && [ ! -L "${tmp_dir}/peek" ]; }; then
+    echo "peek wrapper: archive does not contain a regular peek file" >&2
+    exit 1
+  fi
+  chmod 0755 "${tmp_dir}/peek"
+  mv -f "${tmp_dir}/peek" "$bin"
+  rm -rf "$tmp_dir"
+  trap - EXIT HUP INT TERM
+fi
+
+exec "$bin" "$@"

@@ -1,0 +1,28 @@
+[package]
+name = "poke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency Rust CLI for full-stack UI, API contract, HTTP, and Kubernetes verification"
+repository = "https://github.com/ArtefactoO/poke"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", features = ["sink"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "process", "signal", "sync", "time"] }
+tokio-tungstenite = "0.28"
+toml = "0.8"
+url = "2"
+yaml_serde = "0.10"

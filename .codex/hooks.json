@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/peek hook-stop --format codex --sync",
+            "timeout": 15,
+            "statusMessage": "Checking CODEMAP, docs, and architecture rules"
+          }
+        ]
+      }
+    ]
+  }
+}
