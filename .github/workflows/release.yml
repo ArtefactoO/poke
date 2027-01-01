@@ -4,9 +4,15 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -20,6 +26,9 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,22 +36,41 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify release tag and versions
+        id: release
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
         run: |
-          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            push:refs/tags/*) tag="${GITHUB_REF#refs/tags/}" ;;
+            workflow_dispatch:refs/heads/main) tag="$DISPATCH_TAG" ;;
+            *) echo "Expected a tag push or a manual run from main" >&2; exit 1 ;;
+          esac
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Expected a release tag in vX.Y.Z format" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+          if ! tag_object=$(git show-ref --verify --hash "refs/tags/$tag") ||
+             ! sha=$(git rev-parse --verify "$tag_object^{commit}"); then
+            echo "The release tag must already exist and point to a commit" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$sha" != "$(git rev-parse HEAD)" ]]; then
+            echo "The release tag differs from the pushed commit" >&2
+            exit 1
+          fi
+          if ! main=$(git show-ref --verify --hash refs/remotes/origin/main) ||
+             ! git merge-base --is-ancestor "$sha" "$main"; then
             echo "The release commit must be in origin/main" >&2
             exit 1
           fi
-          python3 - <<'PYTHON'
-          import os
+          git checkout --detach "$sha"
+          python3 - "$tag" <<'PYTHON'
           import re
+          import sys
           import tomllib
           from pathlib import Path
 
-          tag = os.environ["GITHUB_REF_NAME"]
+          tag = sys.argv[1]
           version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
           if tag != f"v{version}":
               raise SystemExit(f"Tag {tag} differs from Cargo package version {version}")
@@ -51,6 +79,7 @@ jobs:
           if default is None or default[1] != tag:
               raise SystemExit(f"Wrapper default must match release tag {tag}")
           PYTHON
+          printf 'tag=%s\nsha=%s\n' "$tag" "$sha" >> "$GITHUB_OUTPUT"
       - run: ./scripts/peek check --format github
       - run: ./scripts/peek ratchet --check
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -73,6 +102,40 @@ jobs:
             exit 1
           fi
           export POKE_TEST_CHROME
+          # Check the same DevTools startup milestone that the tests wait for.
+          python3 - <<'PYTHON'
+          import os
+          import signal
+          import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+
+          signal.signal(signal.SIGTERM, signal.default_int_handler)
+          with tempfile.TemporaryDirectory(prefix="poke-chrome.", dir=os.environ["RUNNER_TEMP"]) as profile:
+              with subprocess.Popen([
+                  os.environ["POKE_TEST_CHROME"], "--headless=new",
+                  "--disable-dev-shm-usage", "--disable-breakpad", "--disable-crash-reporter",
+                  "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+                  "--disable-component-update", "--proxy-server=http://127.0.0.1:9",
+                  "--host-resolver-rules=MAP * ~NOTFOUND", f"--user-data-dir={profile}",
+                  "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "about:blank",
+              ], start_new_session=True) as chrome:
+                  ready = Path(profile) / "DevToolsActivePort"
+                  deadline = time.monotonic() + 20
+                  try:
+                      while chrome.poll() is None and time.monotonic() < deadline:
+                          if ready.is_file() and ready.stat().st_size:
+                              break
+                          time.sleep(0.1)
+                      else:
+                          raise SystemExit("::error::Chrome failed to start DevTools during warmup.")
+                  finally:
+                      try:
+                          os.killpg(chrome.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+          PYTHON
           cargo test --locked --test browser_regressions -- --ignored --test-threads=2
 
   build:
@@ -95,7 +158,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -118,7 +181,8 @@ jobs:
       - name: Package and verify tarball
         env:
           TARGET: ${{ matrix.target }}
-        run: python3 .github/package-release.py "$TARGET" "target/$TARGET/release/poke"
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: GITHUB_REF_NAME="$RELEASE_TAG" python3 .github/package-release.py "$TARGET" "target/$TARGET/release/poke"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: poke-${{ matrix.target }}
@@ -126,7 +190,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build]
+    needs: [verify, build]
     timeout-minutes: 10
     permissions:
       contents: write
@@ -147,10 +211,19 @@ jobs:
           done
           sha256sum "$@" > SHA256SUMS.txt
       - name: Publish GitHub Release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
+          tag_name: ${{ needs.verify.outputs.tag }}
           files: |
             artifacts/poke-*.tar.gz
             artifacts/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
+      - name: Create GitHub Release for existing tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes artifacts/poke-*.tar.gz artifacts/SHA256SUMS.txt
