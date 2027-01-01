@@ -1,0 +1,145 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect Rust and browser changes
+        id: changes
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          PUSH_FORCED: ${{ github.event.forced }}
+        run: |
+          full_checks() {
+            echo "::warning::Could not establish the changed paths. Running all checks."
+            printf 'rust=true\nbrowser=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              base="$PR_BASE"
+              # Classify the merge tree that checkout will test.
+              [[ -n "$base" && "$(git rev-parse --verify HEAD^1)" == "$base" ]] || full_checks
+              [[ -n "$PR_HEAD" && "$(git rev-parse --verify HEAD^2)" == "$PR_HEAD" ]] || full_checks
+              ;;
+            push)
+              base="$PUSH_BEFORE"
+              [[ "$PUSH_FORCED" == false && -n "$PUSH_AFTER" &&
+                 "$(git rev-parse --verify HEAD)" == "$PUSH_AFTER" ]] || full_checks
+              git merge-base --is-ancestor "$base" HEAD || full_checks
+              ;;
+            *) full_checks ;;
+          esac
+
+          paths=$(mktemp "$RUNNER_TEMP/poke-changes.XXXXXX") || full_checks
+          trap 'rm -f "$paths"' EXIT
+          # With rename detection off, both the old and new paths are classified.
+          git diff --name-only -z --no-renames "${base}^{commit}" HEAD -- > "$paths" || full_checks
+
+          contract_example() {
+            # Match the three split_once delimiters in the backend doctor test.
+            git show "$1:docs/CONTRACT.md" | LC_ALL=C awk '
+              { doc = doc $0 "\n" }
+              END {
+                heading = index(doc, "## 3. ")
+                if (!heading) exit 1
+                section = substr(doc, heading + length("## 3. "))
+                fence = index(section, "```toml\n")
+                if (!fence) exit 1
+                body = substr(section, fence + length("```toml\n"))
+                end = index(body, "```")
+                if (!end) exit 1
+                # Preserve trailing newlines through Bash command substitution.
+                printf "%s.", substr(body, 1, end - 1)
+              }'
+          }
+
+          rust=false
+          browser=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              docs/CONTRACT.md)
+                if ! before=$(contract_example "$base") ||
+                   ! after=$(contract_example HEAD) || [[ "$before" != "$after" ]]; then
+                  rust=true
+                fi
+                continue
+                ;;
+              LICENSE|docs/*.md|src/AGENTS.md) continue ;;
+              */*) ;;
+              *.md) continue ;;
+            esac
+            rust=true
+            case "$path" in
+              src/api.rs|src/backend.rs|src/contract.rs|src/contract/*|src/recon.rs|src/recon/*|tests/backend_regressions.rs) ;;
+              *) browser=true; break ;;
+            esac
+          done < "$paths"
+          printf 'rust=%s\nbrowser=%s\n' "$rust" "$browser" >> "$GITHUB_OUTPUT"
+      - name: Repo checks
+        if: ${{ !cancelled() }}
+        run: ./scripts/peek check --format github
+      - name: Check ratchet
+        if: ${{ !cancelled() }}
+        run: ./scripts/peek ratchet --check
+      - name: Summarize pull request impact
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo '<!-- peek-impact -->' >> "$GITHUB_STEP_SUMMARY"
+          if git merge-base HEAD "$BASE_SHA" >/dev/null 2>&1; then
+            ./scripts/peek impact --base "$BASE_SHA" --brief >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Peek could not resolve the pull request base for impact analysis.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.changes.outputs.rust == 'true'
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.changes.outputs.rust == 'true'
+        with:
+          shared-key: poke-debug
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Rust format, clippy, and tests
+        if: steps.changes.outputs.rust == 'true'
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Browser regressions
+        if: steps.changes.outputs.browser == 'true'
+        run: |
+          if ! POKE_TEST_CHROME=$(command -v google-chrome || command -v chromium || command -v chromium-browser); then
+            echo "::error::Chrome or Chromium is required for browser regressions."
+            exit 1
+          fi
+          export POKE_TEST_CHROME
+          cargo test --locked --test browser_regressions -- --ignored --test-threads=2

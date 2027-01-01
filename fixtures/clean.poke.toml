@@ -1,0 +1,45 @@
+name = "fixture-clean"
+base_url = "http://127.0.0.1:4199"
+viewports = ["1440x900", "360x800"]
+themes = ["dark", "light"]
+
+[timeouts]
+network_quiet_ms = 300
+step_timeout_ms = 10000
+toast_window_ms = 1200
+
+[thresholds]
+savebar_clearance_px = 16
+toolbar_shift_max_px = 1.5
+control_height_delta_max_px = 2.5
+header_align_delta_max_px = 8.0
+search_gap_max_px = 32.0
+cls_max_px = 4.0
+check_css_layers = true
+require_theme_background = true
+required_layer_order = ["platform-ui", "utilities"]
+legacy_selectors = [".ah-save-bar", ".ah-dialog"]
+
+[[routes]]
+id = "clean"
+path = "/clean"
+ready_selector = "tbody tr"
+drawer_trigger = "[data-poke='open-drawer']"
+second_drawer_trigger = "[data-poke='open-drawer-alt']"
+search_trigger = "[data-slot='search-toggle']"
+savebar_trigger = "[data-poke='dirty-toggle']"
+escape_after_dirty = true
+
+[routes.chaos]
+filter_reset_trigger = "[data-poke='filter-all']"
+filter_trigger = "[data-poke='filter-alt']"
+filter_api_pattern = "/api/items"
+auth_api_pattern = "/api/items"
+auth_trigger = "[data-poke='refresh']"
+refresh_trigger = "[data-poke='refresh']"
+mutate_trigger = "[data-poke='mutate']"
+mutate_api_pattern = "/api/mutate"
+touch_trigger = "[data-poke='overflow-chip']"
+touch_popover = "[data-poke='overflow-popover']"
+touch_row_marker = "[data-poke='row-opened']"
+focus_selector = "[data-poke='focus-target']"

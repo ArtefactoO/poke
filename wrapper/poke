@@ -1,0 +1,79 @@
+#!/bin/sh
+# Self-bootstrapping wrapper for poke (no manual install required).
+set -eu
+
+POKE_REPO="${POKE_REPO:-ArtefactoO/poke}"
+POKE_VERSION="${POKE_VERSION:-v0.1.0}"
+case "$POKE_VERSION" in
+  *[!A-Za-z0-9.-]*) echo "poke wrapper: invalid POKE_VERSION" >&2; exit 1 ;;
+esac
+case "$POKE_REPO" in
+  *[!A-Za-z0-9._/-]*|./*|../*|*/.|*/..) echo "poke wrapper: invalid POKE_REPO" >&2; exit 1 ;;
+esac
+if ! printf '%s\n' "$POKE_VERSION" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+  echo "poke wrapper: invalid POKE_VERSION" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$POKE_REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+  echo "poke wrapper: invalid POKE_REPO" >&2
+  exit 1
+fi
+# Escape underscores in components so the separator is unambiguous.
+cache_repo="$(printf '%s' "$POKE_REPO" | sed 's/_/%5F/g; s|/|__|')"
+
+os="$(uname -s)"
+arch="$(uname -m)"
+case "${os}:${arch}" in
+  Darwin:arm64)  target="aarch64-apple-darwin" ;;
+  Darwin:x86_64) target="x86_64-apple-darwin" ;;
+  Linux:x86_64)  target="x86_64-unknown-linux-musl" ;;
+  Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-musl" ;;
+  *)
+    echo "poke wrapper: unsupported platform ${os}/${arch}" >&2
+    exit 1
+    ;;
+esac
+
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/poke/${cache_repo}/${POKE_VERSION}/${target}"
+bin="${CACHE_BASE}/poke"
+if ! { [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ]; }; then
+  if [ -d "$bin" ]; then
+    echo "poke wrapper: invalid cache destination" >&2
+    exit 1
+  fi
+  mkdir -p "$CACHE_BASE"
+  archive="poke-${target}.tar.gz"
+  base_url="https://github.com/${POKE_REPO}/releases/download/${POKE_VERSION}"
+  tmp_dir="$(mktemp -d "${CACHE_BASE}/.dl.XXXXXX")"
+  trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+
+  curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+
+  expected="$(awk -v f="$archive" '{ sub(/^\*/, "", $2) } $2 == f { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"
+  if [ -z "$expected" ]; then
+    echo "poke wrapper: checksum for ${archive} not found in SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${tmp_dir}/${archive}" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "${tmp_dir}/${archive}" | awk '{print $1}')"
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "poke wrapper: checksum mismatch for ${archive}" >&2
+    exit 1
+  fi
+
+  tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir" poke
+  if ! { [ -f "${tmp_dir}/poke" ] && [ ! -L "${tmp_dir}/poke" ]; }; then
+    echo "poke wrapper: archive does not contain a regular poke file" >&2
+    exit 1
+  fi
+  chmod 0755 "${tmp_dir}/poke"
+  mv -f "${tmp_dir}/poke" "$bin"
+  rm -rf "$tmp_dir"
+  trap - EXIT HUP INT TERM
+fi
+
+exec "$bin" "$@"

@@ -1,0 +1,75 @@
+[project]
+name = "poke"
+summary = "Standalone Rust CLI for browser UI, API contract, HTTP, and Kubernetes verification"
+
+[codemap]
+output = "docs/CODEMAP.md"
+max_symbols_per_module = 10
+include_dirs = ["src"]
+exclude_patterns = ["_test.go", ".test.ts", ".test.tsx", "_test.py", "__tests__", "testdata", "schema.d.ts", "fonts"]
+show_module_deps = true
+
+[doc_lint]
+include = ["AGENTS.md", "README.md", "docs/**/*.md", "src/**/AGENTS.md"]
+forbid_line_refs = true
+check_relative_links = true
+check_anchors = true
+check_backtick_paths = true
+max_agents_lines = 80
+max_domain_agents_lines = 45
+
+[arch_lint]
+forbid_cycles = true
+
+[[arch_lint.rules]]
+name = "contract-stays-browser-free"
+from = ["src/contract/**"]
+forbid_imports = ["crate::cdp", "crate::browser", "crate::audit"]
+reason = "Static API contract analysis must not depend on Chromium/CDP runtime modules"
+
+[[arch_lint.rules]]
+name = "config-stays-leaf"
+from = ["src/config.rs"]
+forbid_imports = ["crate::audit", "crate::cdp", "crate::api", "crate::recon", "crate::contract"]
+reason = "Configuration and redaction core must stay independent of command runners"
+
+[arch_lint.file_size]
+max_lines = 600
+strict_ratchet = true
+
+[arch_lint.file_size.allow_max]
+"src/api.rs" = 678
+"src/audit.rs" = 1733
+"src/cdp.rs" = 1866
+"src/config.rs" = 805
+"src/contract.rs" = 950
+"src/contract/go.rs" = 902
+"src/recon.rs" = 679
+
+[arch_lint.comments]
+max_block_lines = 10
+forbid_banners = true
+check_doc_refs = true
+forbid_commented_code = true
+
+[arch_lint.duplicates]
+min_lines = 18
+similarity = 0.85
+
+[arch_lint.test_hygiene]
+forbid_fixed_sleep = true
+
+[arch_lint.security]
+forbid_secrets = true
+forbid_insecure_tls = true
+forbid_sql_concat = true
+forbid_hardcoded_dsn = true
+
+[[impact.doc_owners]]
+paths = ["src/**"]
+docs = ["src/AGENTS.md", "docs/CONTRACT.md"]
+
+[[doctor.tools]]
+name = "cargo"
+required = true
+version_args = ["--version"]
