@@ -1,4 +1,7 @@
-use crate::output::{array, escaped, html, page_index, read_report, write_file, write_html};
+use crate::output::{
+    array, escaped, html, page_index, read_complete_report, validate_page_objects, write_file,
+    write_html,
+};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -73,34 +76,17 @@ fn strings<'a>(page: &'a Value, key: &str) -> BTreeSet<&'a str> {
     array(page, key).iter().filter_map(Value::as_str).collect()
 }
 
-fn validate_page_objects(document: &Value, path: &Path) -> Result<()> {
+fn read_baseline_report(path: &Path) -> Result<Value> {
+    let (_, report) = read_complete_report(path)?;
     ensure!(
-        array(document, "pages").iter().all(Value::is_object),
-        "pages must contain only objects: {}",
-        path.display()
+        !array(&report, "pages").is_empty(),
+        "baseline requires a report with page records"
     );
-    Ok(())
-}
-
-fn read_complete_report(path: &Path) -> Result<Value> {
-    let (path, report) = read_report(path)?;
-    ensure!(
-        !array(&report, "pages").is_empty() && report["summary"]["pages_checked"] != 0,
-        "audit report has no checked pages"
-    );
-    validate_page_objects(&report, &path)?;
-    for finding in array(&report, "findings") {
-        if let Some(rule @ ("route_timeout" | "route_error" | "setup_error")) =
-            finding["rule"].as_str()
-        {
-            anyhow::bail!("incomplete audit report: {rule}");
-        }
-    }
     Ok(report)
 }
 
 pub fn export(report: &Path, out: &Path) -> Result<()> {
-    let report = read_complete_report(report)?;
+    let report = read_baseline_report(report)?;
     let mut document = serde_json::to_vec_pretty(&json!({
         "schema_version": 1, "target":report["target"], "pages":page_baselines(&report),
     }))?;
@@ -225,7 +211,7 @@ pub fn diff(baseline_path: &Path, head: &Path, out: &Path) -> Result<bool> {
         "invalid or empty baseline"
     );
     validate_page_objects(&baseline, baseline_path)?;
-    let report = read_complete_report(head)?;
+    let report = read_baseline_report(head)?;
     let head = json!({"pages":page_baselines(&report)});
     let regressions = compare(&baseline, &head);
     write_file(

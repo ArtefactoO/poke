@@ -12,7 +12,7 @@
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/poke/main/wrapper/poke -o scripts/poke
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/poke/v0.2.0/wrapper/poke -o scripts/poke
 chmod +x scripts/poke
 ```
 
@@ -39,7 +39,9 @@ chmod +x scripts/poke
 | `poke map --config poke.toml --out out --svg out/uimap.svg` | Карта экранов `UIMAP.md`, `uimap.json` и векторная схема `uimap.svg` | Да |
 | `poke explore --url <url> --out out` | Read-only обход экранов и вкладок в пределах одного origin без мутаций | Да |
 | `poke baseline --report out/report.json --out baseline.json` | Снимок эталонных метрик, чанков и правил для контроля регрессий | Нет |
-| `poke diff --baseline baseline.json --head out --out diff` | Пиксельный, DOM и бандл-дифф между прогонами или относительно baseline | Нет |
+| `poke diff --base before --head after --out diff` | Сравнение снимков, DOM и находок двух прогонов | Нет |
+| `poke diff --baseline baseline.json --head out --out diff` | Регрессии метрик, бандлов и покрытия относительно baseline | Нет |
+| `poke summary --report out/report.json` | Краткая сводка сохраненного браузерного отчета или сравнения `diff --base` | Нет |
 | `poke contract --config poke.toml --out out` | Статическая сверка OpenAPI, Go-роутера, списка маршрутов JSON, TS mock, `ApiReference` и `uimap.json` | Нет |
 | `poke api --config poke.toml --out out` | Матрица RBAC, заголовки безопасности, cookies и опциональные write-проверки (`--allow-writes`) | Нет |
 | `poke recon --chart deploy/chart --out out` | Аудит Kubernetes по Helm chart, манифестам (`--from-dir`) или кластеру (`--context`) | Нет |
@@ -47,13 +49,26 @@ chmod +x scripts/poke
 
 Коды возврата: `0` при отсутствии ошибок, `1` при наличии ошибок в отчете или просроченных исключений `[[ignore]]`, `2` при ошибке входных данных, падении браузера или нуле проверенных страниц.
 
+В `diff --base` изменения находок определяются только на общих экранах с теми же маршрутом, размером окна и темой. Если у того же контрола и перекрывающего элемента изменилась величина перекрытия или положение центра, это одна открытая находка в `changed_findings`. При неоднозначном совпадении сравнение сохраняет все наблюдения. Находки с экранов, проверенных только в одном прогоне, выводятся отдельно для каждого отчета. Код `0` означает, что во втором отчете нет ошибок. Покрытие при этом может отличаться.
+
+```sh
+poke summary --report out/report.json
+poke summary --report diff/diff.json
+```
+
+Сводка показывает счетчики, группы находок, примеры и путь к полному JSON. Она читает только указанный файл. Код `0` означает, что файл прочитан и сводка сформирована. Ошибки аудита и пробелы покрытия указаны в тексте.
+
 ## Настройки проекта
+
+`map` проверяет все сочетания `viewports` и `themes` из конфига в заданном порядке, как `run`. По умолчанию используются `1440x900` и `360x800` с темой `dark`.
 
 Укажите `extra_inspectors = ["checks/layout.js"]` в начале `poke.toml`, чтобы запускать свои JS-проверки после встроенного layout-инспектора в `layout` и `run`. Пути считаются от каталога конфига. Подключайте только скрипты, которым доверяете. Формат результатов и пример есть в [спецификации](docs/CONTRACT.md#3-poketoml-schema).
 
 Чтобы проверить появление и исчезновение SaveBar без перезагрузки, задайте в `[[routes]]` селекторы `savebar_trigger` и `savebar_revert_trigger`. В `layout` и `run` результат каждого этапа попадёт в `report.json`. [Пример конфигурации](docs/CONTRACT.md#3-poketoml-schema)
 
 Если бэкенд экспортирует маршруты в JSON, передайте файл через `poke contract --routes-json routes.json --out out` или задайте `routes_json` в секции `[contract]`. При совместном использовании с Go-роутером маршруты объединяются.
+
+Для сверки с независимо собранным списком маршрутов mock передайте `--mock-routes-json mock-routes.json` или задайте `mock_routes_json` в секции `[contract]`. При сложной диспетчеризации такой список позволяет проверить обе стороны сверки по фактическим маршрутам. [Формат и правила сверки](docs/CONTRACT.md#7-api-contract-analysis)
 
 Для Helm можно передать несколько файлов `-f` и переопределений `--set`. В отчеты попадают имя релиза и пути к файлам values. Поля данных `Secret`, аннотации и значения `--set` исключаются.
 

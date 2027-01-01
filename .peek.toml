@@ -42,8 +42,8 @@ strict_ratchet = true
 "src/audit.rs" = 1733
 "src/cdp.rs" = 1866
 "src/config.rs" = 805
-"src/contract.rs" = 950
-"src/contract/go.rs" = 902
+"src/contract.rs" = 876
+"src/contract/go.rs" = 839
 "src/recon.rs" = 679
 
 [arch_lint.comments]

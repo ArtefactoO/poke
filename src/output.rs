@@ -1,3 +1,5 @@
+mod findings;
+
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::RgbImage;
@@ -60,6 +62,33 @@ pub fn read_report(path: &Path) -> Result<(PathBuf, Value)> {
         "invalid report: {}",
         path.display()
     );
+    Ok((path, report))
+}
+
+pub(crate) fn validate_page_objects(document: &Value, path: &Path) -> Result<()> {
+    ensure!(
+        array(document, "pages").iter().all(Value::is_object),
+        "pages must contain only objects: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn read_complete_report(path: &Path) -> Result<(PathBuf, Value)> {
+    let (path, report) = read_report(path)?;
+    let checked = report["summary"]["pages_checked"].as_u64();
+    ensure!(
+        checked.map_or(!array(&report, "pages").is_empty(), |count| count > 0),
+        "audit report has no confirmed checks"
+    );
+    validate_page_objects(&report, &path)?;
+    for finding in array(&report, "findings") {
+        if let Some(rule @ ("route_timeout" | "route_error" | "setup_error")) =
+            finding["rule"].as_str()
+        {
+            anyhow::bail!("incomplete audit report: {rule}");
+        }
+    }
     Ok((path, report))
 }
 
@@ -141,7 +170,7 @@ pub fn write_sheet(report: &Value, report_path: &Path, out: &Path) -> Result<()>
             label(&f["route_id"]),
             label(&f["viewport"]),
             label(&f["theme"]),
-            label(&f["selector"]),
+            findings::control_label(f),
             label(&f["actual"]),
             label(&f["expected"])
         )?;
@@ -206,7 +235,14 @@ fn geometry(page: &Value) -> BTreeMap<&str, Value> {
         .map(|(field, value)| (field.as_str(), value.clone()))
         .collect();
     result.insert("toolbar_control_count", json!(controls.len()));
-    result.insert("toolbar_wrapped", json!(top_delta > 8.0));
+    result.insert(
+        "toolbar_wrapped",
+        json!(
+            metrics["toolbar_wrapped"]
+                .as_bool()
+                .unwrap_or(top_delta > 8.0)
+        ),
+    );
     result
 }
 
@@ -221,32 +257,28 @@ fn single_route(pages: &BTreeMap<[&str; 3], &Value>) -> bool {
     pages.keys().map(|id| id[0]).collect::<BTreeSet<_>>().len() == 1
 }
 
-const FINDING_KEYS: [&str; 6] = [
-    "route_id", "viewport", "theme", "rule", "selector", "actual",
-];
-
-fn unmatched_findings<'a>(report: &'a Value, other: &Value) -> Vec<&'a Value> {
-    let compared: BTreeSet<_> = array(other, "findings")
-        .iter()
-        .map(|f| key(f, FINDING_KEYS))
-        .collect();
-    array(report, "findings")
-        .iter()
-        .filter(|f| !compared.contains(&key(f, FINDING_KEYS)))
-        .collect()
-}
-
 pub fn diff(base_path: &Path, head_path: &Path, out: &Path) -> Result<bool> {
-    let (base_path, base) = read_report(base_path)?;
-    let (head_path, head) = read_report(head_path)?;
+    let (base_path, base) = read_complete_report(base_path)?;
+    let (head_path, head) = read_complete_report(head_path)?;
     let mut base_pages = page_index(&base);
     let mut head_pages = page_index(&head);
     let allow_rename = single_route(&base_pages) && single_route(&head_pages);
-    let shared: Vec<_> = base_pages
+    let shared: BTreeSet<_> = base_pages
         .keys()
         .filter(|id| head_pages.contains_key(*id))
         .copied()
         .collect();
+    let [(base_findings, base_only), (head_findings, head_only)] = [&base, &head].map(|report| {
+        array(report, "findings")
+            .iter()
+            .partition::<Vec<_>, _>(|f| shared.contains(&key(f, PAGE_KEYS)))
+    });
+    let changes = findings::compare(base_findings, head_findings);
+    let coverage = json!({
+        "shared":shared.len(), "base_only":base_pages.len() - shared.len(),
+        "head_only":head_pages.len() - shared.len(),
+    });
+
     let mut pairs = Vec::new();
     for id in shared {
         pairs.push((
@@ -315,29 +347,33 @@ pub fn diff(base_path: &Path, head_path: &Path, out: &Path) -> Result<bool> {
         body.push_str("</ul>");
     }
 
-    let new = unmatched_findings(&head, &base);
-    let resolved = unmatched_findings(&base, &head);
-    for (title, findings) in [("New findings", &new), ("Resolved findings", &resolved)] {
-        write!(body, "<h2>{title} ({})</h2><ul>", findings.len())?;
-        for f in findings {
-            write!(
-                body,
-                "<li>{} · {} · {} · {} · {} · {}</li>",
-                label(&f["rule"]),
-                label(&f["route_id"]),
-                label(&f["viewport"]),
-                label(&f["theme"]),
-                label(&f["selector"]),
-                label(&f["actual"])
-            )?;
-        }
-        body.push_str("</ul>");
+    for (title, entries) in [
+        ("New findings", &changes.new),
+        ("Resolved findings", &changes.resolved),
+        ("Uncompared findings from base", &base_only),
+        ("Uncompared findings from head", &head_only),
+    ] {
+        findings::write_list(&mut body, title, entries)?;
     }
+    findings::write_overlay_changes(&mut body, &changes)?;
+    let stats = |report: &Value| {
+        json!({
+            "errors":report["summary"]["errors"],
+            "warnings":report["summary"]["warnings"].as_u64().unwrap_or_else(||
+                array(report, "findings").iter().filter(|entry| entry["severity"] == "warning").count() as u64
+            ),
+            "pages_checked":report["summary"]["pages_checked"].as_u64()
+                .unwrap_or_else(|| array(report, "pages").len() as u64),
+        })
+    };
     let result = json!({
         "schema_version":1,
         "base":base["target"], "head":head["target"], "pages":pages,
         "added_pages":head_pages.keys().collect::<Vec<_>>(), "removed_pages":base_pages.keys().collect::<Vec<_>>(),
-        "new_findings":new, "resolved_findings":resolved,
+        "new_findings":changes.new, "resolved_findings":changes.resolved,
+        "changed_findings":changes.changed, "ambiguous_findings":changes.ambiguous,
+        "coverage":coverage, "base_summary":stats(&base), "head_summary":stats(&head),
+        "uncompared_findings":{"base":base_only,"head":head_only},
     });
     write_html(&out.join("diff.html"), &body)?;
     fs::write(out.join("diff.json"), serde_json::to_vec_pretty(&result)?)?;
@@ -370,10 +406,9 @@ mod tests {
         };
         let wrap = finding("wrapped to multiple rows");
         let height = finding("control height delta");
-        let head = json!({"findings":[wrap, height]});
-        assert_eq!(unmatched_findings(&head, &json!({"findings":[]})).len(), 2);
-        let baseline = json!({"findings":[wrap]});
-        assert_eq!(unmatched_findings(&head, &baseline), vec![&height]);
+        let head = [&wrap, &height];
+        assert_eq!(findings::unmatched_findings(&head, &[]).len(), 2);
+        assert_eq!(findings::unmatched_findings(&head, &[&wrap]), vec![&height]);
     }
 
     #[test]

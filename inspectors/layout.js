@@ -175,26 +175,35 @@
     return findings;
   }
 
+  const toolbarCheckbox = 'input[type="checkbox"], [role="checkbox"]';
+
   function isNonInteractiveCounter(el) {
     if (!el || el.nodeType !== 1) return false;
-    if (el.matches('[data-slot="filter-count"], output, [role="status"]')) {
-      if (!el.querySelector("button, input, select, a[href], [role='combobox']")) return true;
-    }
     const tag = el.tagName.toLowerCase();
-    if ((tag === "span" || tag === "p" || tag === "small" || tag === "label")
-        && !el.querySelector("button, input, select, a[href], [role='combobox']")) {
-      return true;
-    }
-    return false;
+    return (el.matches('[data-slot="filter-count"], output, [role="status"]')
+        || tag === "span" || tag === "p" || tag === "small" || tag === "label")
+      && !el.matches(toolbarCheckbox)
+      && !el.querySelector(`button, input, select, a[href], [role="combobox"], ${toolbarCheckbox}`);
   }
 
+  const toolbarLeaf = `button, input:not([type="hidden"]), select, [role="button"], [role="combobox"], [role="radio"], [role="tab"], ${toolbarCheckbox}`;
+  const toolbarGroup = '[role="radiogroup"], [role="group"], [role="tablist"]';
+  const groupMembers = {
+    group: 'button[aria-pressed], [role="button"][aria-pressed]',
+    radiogroup: 'input[type="radio"], [role="radio"]',
+    tablist: '[role="tab"]',
+  };
+
   function isToolbarControlItem(el) {
+    if (global.getComputedStyle(el).display === "contents") {
+      return Array.from(el.children).some(isToolbarControlItem);
+    }
     if (!isVisible(el)) return false;
     if (isNonInteractiveCounter(el)) return false;
-    if (el.matches('button, select, input, [role="combobox"], [role="radiogroup"], [role="group"], [role="tablist"], [data-slot="search-input"], [data-slot="search-toggle"]')) {
+    if (el.matches(toolbarLeaf + ", " + toolbarGroup + ', [data-slot="search-input"], [data-slot="search-toggle"]')) {
       return true;
     }
-    return Boolean(el.querySelector('button, select, input, [role="combobox"]'));
+    return Boolean(el.querySelector(toolbarLeaf));
   }
 
   function unwrapToolbarItems(bar) {
@@ -203,7 +212,7 @@
     for (let depth = 0; depth < 4; depth++) {
       const interactiveChildren = Array.from(container.children).filter(isToolbarControlItem);
       if (interactiveChildren.length === 1 && interactiveChildren[0].tagName === "DIV"
-          && !interactiveChildren[0].matches('[role="radiogroup"], [role="group"], [role="tablist"], [data-slot="search-input"]')) {
+          && !interactiveChildren[0].matches(toolbarGroup + ', [data-slot="search-input"]')) {
         const inner = Array.from(interactiveChildren[0].children).filter(isToolbarControlItem);
         if (inner.length >= 2) {
           container = interactiveChildren[0];
@@ -218,27 +227,33 @@
     };
   }
 
-  function extractLeafControls(items) {
-    const leaves = [];
-    const seen = new Set();
-    const leafSel = 'button, input:not([type="hidden"]), select, [role="combobox"], [role="radio"], [role="tab"]';
-    for (const item of items) {
-      if (item.matches(leafSel)) {
-        if (isVisible(item) && !seen.has(item)) {
-          seen.add(item);
-          leaves.push(item);
-        }
-      } else {
-        const inner = Array.from(item.querySelectorAll(leafSel)).filter(isVisible);
-        for (const el of inner) {
-          if (!seen.has(el)) {
-            seen.add(el);
-            leaves.push(el);
-          }
+  function toolbarControlsByGroup(container, items) {
+    const leaves = items.flatMap((item) => item.matches(toolbarLeaf) ? [item] : [...item.querySelectorAll(toolbarLeaf)])
+      .filter(isVisible);
+    const compounds = new Set(Array.from(container.querySelectorAll(toolbarGroup)).filter((group) => {
+      if (!isVisible(group)) return false;
+      const members = leaves.filter((leaf) => group.contains(leaf));
+      const memberSelector = groupMembers[group.getAttribute("role")];
+      return members.length >= 2 && members.every((member) => member.matches(memberSelector));
+    }));
+    const groups = new Map();
+    for (const el of leaves) {
+      let control = el;
+      for (let parent = el.parentElement; parent !== container; parent = parent.parentElement) {
+        if (compounds.has(parent)) {
+          control = parent;
+          break;
         }
       }
+      if (!groups.has(control)) groups.set(control, []);
+      groups.get(control).push(el);
     }
-    return leaves;
+    return groups;
+  }
+
+  function rowSpread(rects) {
+    const centers = rects.map((r) => r.top + r.height / 2);
+    return Math.max(...centers) - Math.min(...centers);
   }
 
   function hasLabeledFormField(container) {
@@ -306,6 +321,9 @@
     return cssPath(el);
   }
 
+  const overlayScope = `:is(section, article, form, fieldset, nav, aside, header, footer, dialog, [role="region"], [role="dialog"], ${toolbarGroup})[id]:not([id=""])`;
+  const observedOverlays = new WeakMap();
+
   function checkOverlayOcclusion(surfaces) {
     const findings = [];
     const scope = surfaces.length ? surfaces[0] : document.body;
@@ -313,7 +331,6 @@
       'header button, header a[href], nav a[href], nav button, main button, [role="toolbar"] button, [role="toolbar"] input, [data-slot="filter-bar"] button, [data-slot="filter-bar"] input, [role="tab"], [role="radio"]'
     )).filter(isVisible);
 
-    const seen = new Set();
     for (const el of candidates) {
       if (isFloatingOverlay(el)) continue;
       const r = el.getBoundingClientRect();
@@ -325,18 +342,27 @@
       const overlay = isFloatingOverlay(hit);
       if (overlay) {
         const owner = getOverlayOwner(overlay);
-        const key = `${cssPath(el)}::${owner}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          findings.push({
-            rule: "overlay_occlusion",
-            severity: "error",
-            selector: cssPath(el),
-            rect: rectObj(r),
-            actual: `center (${Math.round(cx)},${Math.round(cy)}) occluded by floating ${owner}`,
-            expected: "interactive control center clickable without floating overlay occlusion",
-          });
+        const selector = cssPath(el);
+        const actual = `center (${Math.round(cx)},${Math.round(cy)}) occluded by floating ${owner}`;
+        const previous = observedOverlays.get(el);
+        // Keep the original label when the same nodes give the same hit observation.
+        if (previous?.overlay === overlay && previous.finding.actual === actual
+            && previous.finding.selector === selector) {
+          findings.push(previous.finding);
+          continue;
         }
+        const parent = !el.id && el.parentElement.closest(overlayScope);
+        const finding = {
+          rule: "overlay_occlusion",
+          severity: "error",
+          selector,
+          ...(parent ? { control_context: cssPath(parent) } : {}),
+          rect: rectObj(r),
+          actual,
+          expected: "interactive control center clickable without floating overlay occlusion",
+        };
+        observedOverlays.set(el, { overlay, finding });
+        findings.push(finding);
       }
     }
     return findings;
@@ -580,37 +606,45 @@
     // 4. Purely structural toolbar discovery & checks
     const filterBars = discoverToolbars(thresholds.toolbar_selectors);
     const toolbarControls = [];
+    let toolbarWrapped = false;
     let searchPresent = false;
     let searchCollapsible = null;
     let searchWidth = null;
 
     for (const bar of filterBars) {
       const { container, items } = unwrapToolbarItems(bar);
-      const leaves = extractLeafControls(items);
-      if (items.length >= 2 && leaves.length >= 2 && isDesktop) {
-        const rects = leaves.map((el) => ({ el, r: el.getBoundingClientRect() }));
-        const minMid = Math.min(...rects.map((x) => x.r.top + x.r.height / 2));
-        const maxMid = Math.max(...rects.map((x) => x.r.top + x.r.height / 2));
-        const heights = rects.map((x) => x.r.height);
-        const hDelta = Math.max(...heights) - Math.min(...heights);
-
-        if (maxMid - minMid > 12) {
+      const groups = toolbarControlsByGroup(container, items);
+      if (isDesktop && (groups.size >= 2 || Array.from(groups.values()).some((controls) => controls.length >= 2))) {
+        const rects = Array.from(groups.keys(), (el) => ({ el, r: el.getBoundingClientRect() }));
+        const spread = Math.max(
+          rowSpread(rects.map(({ r }) => r)),
+          ...Array.from(groups.values(), (controls) => rowSpread(controls.map((el) => el.getBoundingClientRect()))),
+        );
+        if (spread > 12) {
+          toolbarWrapped = true;
           findings.push({
             rule: "toolbar_wrap_or_height",
             severity: "error",
             selector: cssPath(container),
             rect: rectObj(container.getBoundingClientRect()),
-            actual: `wrapped_to_multiple_rows Δy=${Math.round(maxMid - minMid)}px`,
+            actual: `wrapped_to_multiple_rows Δy=${Math.round(spread)}px`,
             expected: "single row on desktop (Δy <= 12px)",
           });
         }
-        if (hDelta > thresholds.control_height_delta_max_px) {
+        for (const checkboxes of [false, true]) {
+          const heights = rects.filter(({ el }) => el.matches(toolbarCheckbox) === checkboxes)
+            .map(({ r }) => r.height);
+          if (heights.length < 2) continue;
+          const min = Math.min(...heights);
+          const max = Math.max(...heights);
+          const hDelta = max - min;
+          if (hDelta <= thresholds.control_height_delta_max_px) continue;
           findings.push({
             rule: "toolbar_wrap_or_height",
             severity: "error",
             selector: cssPath(container),
             rect: rectObj(container.getBoundingClientRect()),
-            actual: `control height delta=${Math.round(hDelta * 10) / 10}px (min=${Math.round(Math.min(...heights))}, max=${Math.round(Math.max(...heights))})`,
+            actual: `control height delta=${Math.round(hDelta * 10) / 10}px (min=${Math.round(min)}, max=${Math.round(max)})`,
             expected: `height delta <= ${thresholds.control_height_delta_max_px}px`,
           });
         }
@@ -766,6 +800,7 @@
         overflow_x: pageOverflowX,
         drawer_widths: drawerWidths,
         toolbar_controls: toolbarControls,
+        toolbar_wrapped: toolbarWrapped,
         header_actions_delta_y: headerActionsDeltaY,
         search_present: searchPresent,
         search_collapsible: searchCollapsible,

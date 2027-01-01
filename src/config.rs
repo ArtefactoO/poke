@@ -120,7 +120,7 @@ pub enum SetupStep {
     },
 }
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 impl Setup {
     pub fn redactions(&self) -> Redactions {

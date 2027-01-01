@@ -10,8 +10,10 @@ mod contract;
 mod doctor;
 mod map;
 mod output;
+mod overlay;
 mod recon;
 mod setup;
+mod summary;
 
 use anyhow::{Result, bail, ensure};
 use audit::Mode;
@@ -54,6 +56,11 @@ enum Operation {
         flags: BrowserFlags,
         #[arg(long)]
         no_axe: bool,
+    },
+    /// Summarize a saved browser report or report comparison
+    Summary {
+        #[arg(long)]
+        report: PathBuf,
     },
     Sheet {
         #[arg(long)]
@@ -160,6 +167,10 @@ async fn execute(cli: Cli) -> Result<u8> {
             ci,
         ),
         Operation::Map { flags, svg } => (flags, Mode::Map, svg, Default::default()),
+        Operation::Summary { report } => {
+            summary::run(&report)?;
+            return Ok(0);
+        }
         Operation::Sheet { report, out } => {
             let (path, report) = output::read_report(&report)?;
             output::write_sheet(&report, &path, &out)?;
@@ -223,11 +234,8 @@ async fn execute(cli: Cli) -> Result<u8> {
             return Ok(result_code(&report, fatal));
         }
     };
-    let mut config = Config::read(&flags.config, flags.base_url)?;
-    if matches!(mode, Mode::Map) {
-        config.viewports = vec!["1440x900".into(), "360x800".into()];
-        config.themes = vec!["dark".into()];
-    } else {
+    let config = Config::read(&flags.config, flags.base_url)?;
+    if !matches!(mode, Mode::Map) {
         ensure!(!config.routes.is_empty(), "routes must be nonempty");
     }
     let max_run_ms = flags.timeout_ms.unwrap_or(config.timeouts.max_run_ms);

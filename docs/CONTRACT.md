@@ -1,4 +1,4 @@
-# Poke 0.1.0 — CLI Contract & Report Schema
+# Poke 0.2.0 — CLI Contract & Report Schema
 
 ## 1. Architecture & Embedded Inspectors
 
@@ -18,13 +18,14 @@ poke layout   --config <poke.toml> --out <dir> [--chrome <path>] [--no-axe] [--b
 poke chaos    --config <poke.toml> --out <dir> [--chrome <path>] [--base-url <url>]
 poke run      --config <poke.toml> --out <dir> [--chrome <path>] [--no-axe] [--base-url <url>]
 poke sheet    --report <report.json> --out <sheet.html>
+poke summary  --report <report.json-or-diff.json>
 poke map      --config <poke.toml> --out <dir> [--svg <uimap.svg>] [--chrome <path>] [--base-url <url>]
 poke init     --url <url> --out <poke.toml> [--chrome <path>]
 poke explore  --url <url> --out <dir> [--config <poke.toml>] [--max-routes <n>] [--chrome <path>]
 poke baseline --report <report.json> --out <baseline.json>
 poke diff     (--base <dir-or-report.json> | --baseline <baseline.json>) --head <dir-or-report.json> --out <dir>
 poke contract [--config <poke.toml>] [--openapi <path>] [--router <path>] [--routes-json <path>]
-              [--mock <path>]
+              [--mock <path> | --mock-routes-json <path>]
               [--api-ref <path>] [--uimap <uimap.json>] [--openapi-scope full|partial]
               [--api-ref-from-openapi[=true|false]] [--ignore-prefix <list>] --out <dir>
 poke api      --config <poke.toml> --out <dir> [--allow-writes]
@@ -39,7 +40,13 @@ Exit codes:
 - `1` — command completed cleanly, `summary.errors > 0` (findings detected).
 - `2` — invalid input or incomplete execution, including a browser crash, a route execution failure, or an audit with zero checked pages.
 
-`baseline` and `diff --baseline` require an audit report with checked pages and no `route_error`, `route_timeout`, or `setup_error` findings. The report and the baseline must each have a nonempty `pages` array containing only objects. A v1 report can omit `summary.pages_checked`. Validation failures exit `2` and preserve existing output files. Completed audits can contain ordinary findings. Baseline comparison exits `1` for regressions or `0` when none are found.
+`baseline` and both modes of `diff` require complete audit reports. A positive integer `summary.pages_checked` confirms completed checks. A v1 report can omit the counter if `pages` is nonempty. An explicit `0` or any `route_error`, `route_timeout`, or `setup_error` finding indicates an incomplete audit. The `pages` array must contain only objects. Validation failures exit `2` and preserve existing output files.
+
+`diff --base` accepts different coverage, including reports with no shared screens. An empty `pages` array requires a positive integer `summary.pages_checked`. Only page records establish shared screens for visual and finding comparison. For valid inputs the command exits `1` when the head report has `summary.errors > 0` and `0` otherwise. Exit `0` can accompany missing screens and does not establish a fix.
+
+`baseline` and `diff --baseline` also require a nonempty `pages` array in the audit report. The saved baseline must have a nonempty `pages` array containing only objects. `diff --baseline` exits `1` for regressions, including `page_missing`, or `0` when none are found.
+
+For `summary`, exit `0` means the file was read and summarized, including when a saved audit has errors or incomplete coverage. Exit `2` means the input could not be read or validated. The command performs no audit.
 
 ## 3. `poke.toml` Schema
 
@@ -185,6 +192,26 @@ Pages checked with `savebar_revert_trigger` have an optional `savebar` object wi
 
 A stage records `hidden` (including absent), `visible`, `document_changed`, or `not_reached`. The top-level status is `failed` for a transition violation, `incomplete` when the check started but an action or observation could not complete, and `not_reached` when the layout pass stopped before the check. The revert action requires a confirmed visible SaveBar in the original document. The object contains observations only. A violation produces a `savebar_transition_*` finding with `savebar_transition: true` and exits `1`. An incomplete check exits `2` through the route failure path.
 
+### Report comparison with `diff --base`
+
+A distinguishable `overlay_occlusion` finding in a browser report has an optional `id`. Its SHA-256 identity includes the rule, route ID, viewport, theme, control selector, and owner selector from the inspector's `center (…) occluded by floating …` observation. For a control without its own ID, an optional `control_context` records the closest enclosing landmark, section, form, or semantic group with a DOM ID and participates in the identity. The page-wide `main` landmark is skipped, so its ID does not affect a control's identity. Use a stable ID on the control or an enclosing semantic group when identical controls need individual matches. The identity excludes coordinates, DOM positions, labels, and measurements. IDs are assigned after redaction. Within each findings list, repeated identities or masked identity fields have no individual ID. GitLab Code Quality uses the same ID when available.
+
+In `diff.json` schema v1, changes are evaluated only for screens present in both reports with the same `route_id`, `viewport`, and `theme`. Other rules still match by the string values of `rule`, `selector`, and `actual` on those screens. Findings outside shared screens are included as full records in `uncompared_findings.base` or `uncompared_findings.head`.
+
+For `overlay_occlusion`, comparison derives identity from saved observations, including v1 findings without an ID. It matches unique shared contexts first, then compares the remaining observations for the same control selector and owner. A missing context permits the legacy one-to-one match. A context rename, a masked identity, or multiple remaining candidates on a shared screen can leave both sides ambiguous. These groups retain all unpaired observations. During a mutation within one document, the same control and overlay nodes with the same hit observation retain the initial label for counting.
+
+On screens shared by layout and chaos, `run` combines complete counts for any hit with a new occurrence. It counts shared contexts first and compares the remaining multiplicity by screen, selector, and hit observation. When the remaining count grows across differing contexts, those occurrences are reported without individual context. On other screens, chaos reports the mutation increment.
+
+A change to `actual`, `severity`, or `expected` in a one-to-one match produces one `changed_findings` entry with `id` and the full `base` and `head` findings. A numeric `actual` or a number suffixed by `px` represents an overlap magnitude in pixels. When both magnitudes are comparable and differ, `measurement_change` is `decreased` or `increased`. A changed center point records geometry only and has no direction. Observations without a known owner match within the ownerless identity. The HTML report displays the same comparison and shows both expected values when they differ.
+
+`pages` retains pixel and DOM comparison, including pairing viewports and themes when each report covers a single route and that route was renamed. `added_pages` and `removed_pages` list the remaining unpaired screens. `coverage.shared`, `coverage.base_only`, and `coverage.head_only` count screen keys before any visual pairing across renamed routes. `base_summary` and `head_summary` carry the saved checked-page, error, and warning counts, including findings that did not change.
+
+### Saved report summary
+
+`summary` accepts a saved v1 browser audit JSON (`layout`, `run`, or `chaos`) or a v1 comparison from `diff --base`. It reads one file and does not resolve screenshot paths, load project configuration, launch Chromium, or access the network. A saved audit with zero checked pages or a fatal route or setup finding is labeled incomplete. For comparisons without saved audit totals, the totals are marked unavailable. A missing screen or comparison without shared screens is reported as a coverage gap. On each side, saved totals must cover all recorded screens and listed findings. Without shared screens, all findings must be accounted for as uncompared. Contradictions exit with code 2.
+
+The text includes occurrence counts by rule and severity, up to eight displayed groups total, and up to two distinct location examples per group. It shows how many occurrences and groups were omitted. Examples use the saved route ID, viewport, theme, selector, and a valid ID when available. It escapes terminal controls, bounds long labels, and shows the path to the full result.
+
 ## 5. Canonical Rule IDs
 
 | Rule ID | Category | Trigger condition |
@@ -199,7 +226,7 @@ A stage records `hidden` (including absent), `visible`, `document_changed`, or `
 | `savebar_transition_did_not_hide` | layout | SaveBar is still visible after the revert click |
 | `savebar_transition_document_changed` | layout | The original main document is replaced during the check |
 | `toolbar_shift` | layout | Clicking collapsible `SearchInput` moves sibling filter controls by `> toolbar_shift_max_px` on `x` or `y` |
-| `toolbar_wrap_or_height` | layout | On desktop (`>= 1280px`), controls inside a `[data-slot="filter-bar"]` wrap to a 2nd row (`Δtop > 8px`) OR sibling control heights differ by `> control_height_delta_max_px`, OR search input inside a filter bar has gap `> search_gap_max_px` when no right action group exists |
+| `toolbar_wrap_or_height` | layout | On desktop (`>= 1280px`), toolbar control centers span more than 12px vertically or their heights differ by more than `control_height_delta_max_px`. Native and ARIA checkboxes are compared with each other for height. They also contribute to wrap detection and toolbar geometry. A measurable group of pressed-state buttons, radiogroup of radios, or tablist of tabs contributes one outer rectangle when it has at least two visible members. Inner rows still contribute to the wrap finding and the `toolbar_wrapped` metric. |
 | `header_misaligned` | layout | Action buttons in page header have vertical center misaligned from header title by `> header_align_delta_max_px` (on desktop `>= 1280px`) |
 | `multi_surface` | layout | More than 1 visible `Drawer`/`Dialog` open simultaneously (e.g. pressing `Escape` with dirty `SaveBar` spawns a 2nd `Dialog`) |
 | `drawer_width_mismatch` | layout | Two drawers on the same desktop viewport have widths differing by `> 4px` |
@@ -242,6 +269,7 @@ openapi = "docs/openapi.yaml"
 router = "internal/httpapi"
 routes_json = "routes.json"
 mock = "ui/dev-mock"
+# mock_routes_json = "mock-routes.json" # alternative to scanning mock source
 api_ref = "ui/src/pages/ApiReference.tsx"
 uimap = "artifacts/map/uimap.json"
 ignore_prefix = ["/healthz", "/readyz", "/livez", "/metrics", "/__dev"]
@@ -258,8 +286,37 @@ OpenAPI drift compares the normalized OpenAPI routes with the union of routes fr
 - `full` checks the implementation and OpenAPI in both directions.
 - `partial` requires OpenAPI and at least one implementation source. It checks that every OpenAPI route is implemented and permits extra implemented routes (`metadata.openapi_scope = "partial"`).
 - A parameter segment in the implementation covers a literal segment at the same position, with equal path length and a compatible method.
-- Static Go extraction handles string constants/bindings, concatenation, literal loops, verb registrations, chi `Route`/`Mount`, `http.StripPrefix` (with outer ServeMux method/path intersection and parameter narrowing), and direct or variable-assigned router factory calls.
-- Static TypeScript extraction recognizes route tables, tuples, dispatch conditions, and prefix transformations.
+- Static Go extraction handles string constants and bindings, concatenation, literal loops, verb registrations, chi `Route`/`Mount`, `http.StripPrefix` (with outer ServeMux method/path intersection and parameter narrowing), and direct or variable-assigned router factory calls. It also recognizes a direct call on a named, typed receiver when the corresponding method in the same package starts by passing its second parameter unchanged to `ServeMux.HandleFunc` on its first parameter. The second parameter may be part of a Go parameter group, and later arguments can have any type. Pass an explicit backend inventory for calls resolved through interfaces, constructor results, fields, conditional forwarding or additional helpers.
+- Static TypeScript extraction recognizes route tables, tuples, direct registrations, dispatch conditions, and some prefix transformations. It scans supported syntax without running the application. Complex dispatch or calls resolved at runtime can hide registrations or leave the method unknown. Use a verified, independently collected mock inventory for those cases.
+
+Use `--mock-routes-json` or `[contract].mock_routes_json` for a verified mock inventory. The file accepts the same shapes as `routes_json` and is a consumer source. A CLI mock option replaces either configured mock source. Supply at most one mock option on the command line and at most one mock field when selecting the source from TOML. Both the explicit and static modes report mock routes absent from the backend as `contract_mock_orphan` errors (exit `1`) and backend routes missing from the mock as `contract_mock_missing` warnings (exit `0` when there are no errors). Invalid input exits `2`.
+
+The reverse check for an explicit inventory covers all backend paths, even when the inventory is `[]`. The static mock and ApiReference reverse checks keep their `/api/` scope. If static mock extraction yields zero routes, `contract_incomplete_source` warns that the backend-to-mock check was skipped. The Markdown report and `metadata.mock_reverse_check_skipped` identify that skip. OpenAPI, ApiReference and UIMAP checks still run with their own scopes.
+
+The JSON report records normalized route counts in `sources`, selected input paths in `metadata.source_inputs`, and best-effort inputs in `metadata.static_sources`. `metadata.api_ref_from_openapi` identifies an ApiReference derived from the OpenAPI input. The report lists static extraction separately because its count measures the routes the scanner recognized.
+
+```sh
+poke contract --routes-json public-backend.json --mock-routes-json mock-routes.json \
+  --openapi api.yaml --openapi-scope partial --out artifacts/public-contract
+```
+
+For separate listeners, select the intended listener in the exported backend inventory before running the comparisons. If the inventory stores a `listener` property on each route, this example supplies only the public listener:
+
+```sh
+jq '[.routes[] | select(.listener == "public") | {method, path}]' \
+  exported-listeners.json > public-backend.json
+```
+
+Keep full listener checks in their own runs. For a selective ApiReference, run a separate comparison against the implementation routes within its documented scope. Keep the scope as an independently maintained route group or prefix, so a deleted documentation entry still produces a missing finding:
+
+```sh
+jq '[.[] | select(.path | startswith("/api/catalog/"))]' public-backend.json \
+  > catalog-backend.json
+poke contract --routes-json catalog-backend.json --api-ref CatalogApi.tsx \
+  --out artifacts/catalog-reference
+```
+
+Keep the listener-wide run for implementation, OpenAPI and mock comparisons. `ignore_prefix` applies to every source in one run.
 
 ## 8. Waivers (`[[ignore]]`)
 

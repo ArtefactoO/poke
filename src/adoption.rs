@@ -53,7 +53,14 @@ impl CiOptions {
                 _ => continue,
             };
             let description = [
-                "endpoint", "route_id", "viewport", "theme", "selector", "detail", "actual",
+                "endpoint",
+                "route_id",
+                "viewport",
+                "theme",
+                "selector",
+                "control_context",
+                "detail",
+                "actual",
             ]
             .map(|key| field(finding, key))
             .into_iter()
@@ -66,10 +73,13 @@ impl CiOptions {
                 println!("::{level} title={title}::{}", github(&description));
             }
             if self.gitlab_codequality.is_some() {
-                let identity = json!([rule, severity, path, description]).to_string();
-                let digest = ring::digest::digest(&ring::digest::SHA256, identity.as_bytes());
-                let fingerprint: String =
-                    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                let fingerprint = finding["id"]
+                    .as_str()
+                    .filter(|_| rule == crate::overlay::RULE)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        crate::overlay::fingerprint(&json!([rule, severity, path, description]))
+                    });
                 quality.push(json!({
                     "description": description, "check_name": rule, "fingerprint": fingerprint,
                     "severity": severity, "location": {"path": path, "lines": {"begin": 1}}
