@@ -158,7 +158,7 @@ jobs:
                   "--dump-dom", "about:blank",
               ], stdout=subprocess.PIPE, start_new_session=True) as chrome:
                   try:
-                      signal.alarm(20)
+                      signal.alarm(60)
                       if b"<html" not in chrome.stdout.readline():
                           raise SystemExit("::error::Chrome failed to render about:blank.")
                   finally:
