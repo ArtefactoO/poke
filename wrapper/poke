@@ -3,7 +3,7 @@
 set -eu
 
 POKE_REPO="${POKE_REPO:-ArtefactoO/poke}"
-POKE_VERSION="${POKE_VERSION:-v0.1.0}"
+POKE_VERSION="${POKE_VERSION:-v0.2.0}"
 case "$POKE_VERSION" in
   *[!A-Za-z0-9.-]*) echo "poke wrapper: invalid POKE_VERSION" >&2; exit 1 ;;
 esac

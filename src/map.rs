@@ -258,14 +258,15 @@ pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
         coverage["total_pages"], coverage["unique_screens"], coverage["blocked_by_modal"]
     )?;
     if !array(&map, "findings").is_empty() {
-        markdown.push_str("| Rule | Route | Viewport | Details |\n|---|---|---|---|\n");
+        markdown.push_str("| Rule | Route | Viewport · theme | Details |\n|---|---|---|---|\n");
         for finding in array(&map, "findings") {
             writeln!(
                 markdown,
-                "| {} | {} | {} | {} |",
+                "| {} | {} | {} · {} | {} |",
                 md(label(&finding["rule"])),
                 md(label(&finding["route_id"])),
                 md(label(&finding["viewport"])),
+                md(label(&finding["theme"])),
                 md(label(&finding["actual"]))
             )?;
         }
@@ -288,8 +289,9 @@ pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
         for page in entries {
             writeln!(
                 markdown,
-                "- **{}** → `{}` · {} requests · {} DOM nodes · {} findings",
+                "- **{} · {}** → `{}` · {} requests · {} DOM nodes · {} findings",
                 md(label(&page["viewport"])),
+                md(label(&page["theme"])),
                 md(label(&page["final_url"])),
                 page["request_count"],
                 page["dom_nodes"],
@@ -368,6 +370,7 @@ fn wrap(text: &str) -> Vec<String> {
 }
 
 fn render_svg(map: &Value) -> Result<String> {
+    const BADGE_LIMIT: usize = 44;
     let mut body = String::new();
     let mut y = 116;
     for page in array(map, "routes") {
@@ -416,11 +419,18 @@ fn render_svg(map: &Value) -> Result<String> {
                 r#"<rect x="{x}" y="{y}" width="376" height="{height}" rx="10" class="card"/>"#
             )?;
             let badge = match column {
-                0 => format!(
-                    "{} · {}",
-                    label(&page["route_id"]),
-                    label(&page["viewport"])
-                ),
+                0 => {
+                    let profile = format!(
+                        " · {} · {}",
+                        label(&page["viewport"]),
+                        label(&page["theme"])
+                    );
+                    let route: String = label(&page["route_id"])
+                        .chars()
+                        .take(BADGE_LIMIT.saturating_sub(profile.chars().count()))
+                        .collect();
+                    format!("{route}{profile}")
+                }
                 1 => {
                     if page["modal_open"] == true {
                         "MODAL OPEN".to_owned()
@@ -433,7 +443,7 @@ fn render_svg(map: &Value) -> Result<String> {
                     page["request_count"], page["findings_count"]
                 ),
             };
-            let badge = badge.chars().take(44).collect::<String>();
+            let badge = badge.chars().take(BADGE_LIMIT).collect::<String>();
             writeln!(
                 body,
                 r#"<text x="{tx}" y="{baseline}" class="badge">{}</text>"#,

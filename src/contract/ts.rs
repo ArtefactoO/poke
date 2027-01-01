@@ -1,12 +1,14 @@
 use super::{
-    Routes, Strings, Token, arguments, branches, expr, expression, go, join_path, literal, method,
-    normalize, syntax, top_level,
+    Routes, Strings, Token, arguments, expr, expression, go, join_path, literal, method, normalize,
+    syntax, top_level, valid_method,
 };
 use anyhow::Result;
+use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::LazyLock,
 };
 
 fn constants(tokens: &[Token<'_>]) -> Strings {
@@ -103,11 +105,11 @@ fn declared_prefix(constants: &Strings) -> Option<&str> {
     (prefixes.len() == 1).then(|| *prefixes.first().unwrap())
 }
 
-pub(super) fn path_subject(name: &str, relative: &Strings) -> bool {
+fn path_subject(name: &str, relative: &Strings) -> bool {
     matches!(name, "path" | "pathname" | "Path") || relative.contains_key(name)
 }
 
-pub(super) fn subject_prefix<'a>(
+fn subject_prefix<'a>(
     subject: &str,
     relative: &'a Strings,
     prefix: Option<&'a str>,
@@ -118,7 +120,7 @@ pub(super) fn subject_prefix<'a>(
         .or_else(|| (subject == "path").then_some(prefix).flatten())
 }
 
-pub(super) fn ts_path(path: &str, prefix: Option<&str>) -> Option<String> {
+fn ts_path(path: &str, prefix: Option<&str>) -> Option<String> {
     if path.is_empty() || path.contains(char::is_whitespace) {
         return None;
     }
@@ -211,6 +213,161 @@ pub(super) fn definitions(input: &str) -> Routes {
 
 fn single_prefix(prefixes: &BTreeSet<String>) -> Option<&str> {
     (prefixes.len() == 1).then(|| prefixes.first().unwrap().as_str())
+}
+
+type Branch = (Option<String>, Option<String>);
+
+fn predicate(
+    tokens: &[Token<'_>],
+    constants: &Strings,
+    relative: &Strings,
+    prefix: Option<&str>,
+) -> Branch {
+    if let Some(operator) =
+        top_level(tokens, 0, tokens.len()).find(|&i| matches!(tokens[i].text, "===" | "=="))
+        && operator > 0
+        && let Some(value) = expression(tokens, operator + 1, tokens.len(), constants)
+    {
+        let subject = tokens[operator - 1].text;
+        if matches!(subject, "method" | "Method") && valid_method(&value) {
+            return (Some(value.to_ascii_uppercase()), None);
+        }
+        if path_subject(subject, relative) {
+            return (
+                None,
+                ts_path(&value, subject_prefix(subject, relative, prefix)),
+            );
+        }
+    }
+    if tokens.first().is_none_or(|token| token.text == "!") {
+        return (None, None);
+    }
+    if let Some(index) = tokens.iter().position(|token| token.text == "startsWith")
+        && index >= 2
+        && tokens[index - 1].text == "."
+        && path_subject(tokens[index - 2].text, relative)
+        && tokens.get(index + 1).and_then(|token| token.close) == Some(tokens.len() - 1)
+        && let Some(value) = expression(tokens, index + 2, tokens.len() - 1, constants)
+    {
+        let scoped = subject_prefix(tokens[index - 2].text, relative, prefix);
+        // A trailing slash denotes the base of a path family.
+        return (None, ts_path(&value, scoped));
+    }
+    static MATCHER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"\(\?<[^>]+>[^/]*\)|\(\[\^/\]\+\)|\[\^/\]\+|\([^/]+\)|\\[dw]\+|\\d\{[0-9,]+\}|\.\+"#,
+        )
+        .unwrap()
+    });
+    for window in tokens.windows(5) {
+        let regex_arg = if window[1].text == "."
+            && matches!(window[2].text, "test" | "exec")
+            && window[3].text == "("
+            && path_subject(window[4].text, relative)
+        {
+            Some((window[0].text, window[4].text))
+        } else if window[1].text == "."
+            && window[2].text == "match"
+            && window[3].text == "("
+            && path_subject(window[0].text, relative)
+        {
+            Some((window[4].text, window[0].text))
+        } else {
+            None
+        };
+        if let Some((value, subject)) = regex_arg
+            && let Some((pattern, _flags)) =
+                value.strip_prefix('/').and_then(|v| v.rsplit_once('/'))
+        {
+            let path = MATCHER
+                .replace_all(
+                    pattern.trim_start_matches('^').trim_end_matches('$'),
+                    ":param",
+                )
+                .replace(r"\/", "/");
+            if path.starts_with('/')
+                && path.split('/').nth(1) != Some(":param")
+                && !pattern.contains('|')
+            {
+                return (
+                    None,
+                    ts_path(&path, subject_prefix(subject, relative, prefix)),
+                );
+            }
+        }
+    }
+    (None, None)
+}
+
+fn predicate_with_indices(
+    tokens: &[Token<'_>],
+    start: usize,
+    end: usize,
+    constants: &Strings,
+    relative: &Strings,
+    prefix: Option<&str>,
+) -> Branch {
+    let term = tokens[start..end]
+        .iter()
+        .map(|token| Token {
+            text: token.text,
+            close: token.close.and_then(|close| close.checked_sub(start)),
+        })
+        .collect::<Vec<_>>();
+    predicate(&term, constants, relative, prefix)
+}
+
+fn branches(
+    tokens: &[Token<'_>],
+    mut start: usize,
+    mut end: usize,
+    constants: &Strings,
+    relative: &Strings,
+    prefix: Option<&str>,
+) -> BTreeSet<Branch> {
+    while start < end && tokens[start].text == "(" && tokens[start].close == Some(end - 1) {
+        start += 1;
+        end -= 1;
+    }
+    let join = |op| top_level(tokens, start, end).filter(move |&index| tokens[index].text == op);
+    let mut alternatives = join("||").peekable();
+    if alternatives.peek().is_some() {
+        let mut combined = BTreeSet::new();
+        for boundary in alternatives.chain(std::iter::once(end)) {
+            combined.extend(branches(
+                tokens, start, boundary, constants, relative, prefix,
+            ));
+            start = boundary + 1;
+        }
+        return combined;
+    }
+    let mut terms = join("&&").peekable();
+    if terms.peek().is_none() {
+        return BTreeSet::from([predicate_with_indices(
+            tokens, start, end, constants, relative, prefix,
+        )]);
+    }
+
+    let mut combined = BTreeSet::from([(None, None)]);
+    for boundary in terms.by_ref().chain(std::iter::once(end)) {
+        let next = branches(tokens, start, boundary, constants, relative, prefix);
+        let mut intersection = BTreeSet::new();
+        for (method, path) in &combined {
+            for (other_method, other_path) in &next {
+                if (method.is_none() || other_method.is_none() || method == other_method)
+                    && (path.is_none() || other_path.is_none() || path == other_path)
+                {
+                    intersection.insert((
+                        method.clone().or_else(|| other_method.clone()),
+                        path.clone().or_else(|| other_path.clone()),
+                    ));
+                }
+            }
+        }
+        combined = intersection;
+        start = boundary + 1;
+    }
+    combined
 }
 
 fn dispatch(

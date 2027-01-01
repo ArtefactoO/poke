@@ -2824,3 +2824,927 @@ path = "/"
 
 #[path = "browser/savebar.rs"]
 mod savebar;
+
+#[test]
+#[ignore = "requires Chromium path in POKE_TEST_CHROME"]
+fn overlay_identity_survives_geometry_and_preserves_simultaneous_duplicates() {
+    let chrome = env::var_os("POKE_TEST_CHROME").expect("POKE_TEST_CHROME");
+    let server = Server::start(|request| {
+        let inset = if request == "GET /before" { 64 } else { 80 };
+        let second = if request == "GET /duplicates" {
+            r#"<button class="save">Second</button>"#
+        } else {
+            ""
+        };
+        page(&format!(
+            r#"<style>
+            button {{ position:absolute; left:{inset}px; top:80px; width:80px; height:40px }}
+            #float {{ position:fixed; z-index:30; left:48px; top:70px; width:240px; height:60px }}
+            </style><button class="save">Save</button>{second}<div id="float">Overlay</div>"#
+        ))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("poke.toml");
+    let layout = |route: &str| {
+        let out = dir.path().join(route.trim_start_matches('/'));
+        fs::write(
+            &config,
+            format!(
+                r#"name = "overlay smoke"
+base_url = "http://{}"
+themes = ["light"]
+viewports = ["360x800"]
+[[routes]]
+id = "entry"
+path = "{route}"
+"#,
+                server.address,
+            ),
+        )
+        .unwrap();
+        let process = Command::new(env!("CARGO_BIN_EXE_poke"))
+            .args(["layout", "--no-axe", "--chrome"])
+            .arg(&chrome)
+            .arg("--config")
+            .arg(&config)
+            .arg("--out")
+            .arg(&out)
+            .arg("--gitlab-codequality")
+            .arg(out.join("quality.json"))
+            .output()
+            .unwrap();
+        assert_eq!(process.status.code(), Some(1), "{process:?}");
+        let report = read_json(out.join("report.json"));
+        let overlays: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["rule"] == "overlay_occlusion")
+            .cloned()
+            .collect();
+        (out, overlays)
+    };
+    let (base, before) = layout("/before");
+    let (head, after) = layout("/after");
+    assert_eq!(before.len(), 1);
+    assert_eq!(after.len(), 1);
+    let id = before[0]["id"].as_str().expect("saved overlay ID");
+    assert_eq!(after[0]["id"], id);
+    assert_ne!(before[0]["actual"], after[0]["actual"]);
+    for dir in [&base, &head] {
+        let quality = read_json(dir.join("quality.json"));
+        assert!(
+            quality
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["fingerprint"] == id)
+        );
+    }
+    let out = dir.path().join("diff");
+    let compare = |head: &std::path::Path| {
+        let process = Command::new(env!("CARGO_BIN_EXE_poke"))
+            .args(["diff", "--base"])
+            .arg(&base)
+            .arg("--head")
+            .arg(head)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(process.status.code(), Some(1), "{process:?}");
+        read_json(out.join("diff.json"))
+    };
+    let comparison = compare(&head);
+    let change = &comparison["changed_findings"][0];
+    assert_eq!(change["id"], id);
+    assert_eq!(change["base"]["actual"], before[0]["actual"]);
+    assert_eq!(change["head"]["actual"], after[0]["actual"]);
+    assert!(change.get("measurement_change").is_none());
+    let (duplicates, observations) = layout("/duplicates");
+    assert_eq!(observations.len(), 2);
+    assert!(
+        observations
+            .iter()
+            .all(|finding| finding.get("id").is_none())
+    );
+    let comparison = compare(&duplicates);
+    assert_eq!(
+        comparison["ambiguous_findings"][0]["head"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "requires Chromium path in POKE_TEST_CHROME"]
+fn run_preserves_a_second_overlay_occurrence_added_by_chaos() {
+    let chrome = env::var("POKE_TEST_CHROME").expect("POKE_TEST_CHROME");
+    let loads = std::sync::atomic::AtomicUsize::new(0);
+    let server = Server::start(move |request| {
+        let (section, wrapper, click) = match request {
+            "GET /add" | "GET /reload-add" => (
+                "draft",
+                "row-before",
+                "document.querySelector('.save').after(document.querySelector('.save').cloneNode(true))",
+            ),
+            "GET /neighbor" => (
+                "draft",
+                "row-before",
+                "let a=document.querySelector('section'), b=a.cloneNode(true); b.id='final'; a.before(b)",
+            ),
+            "GET /rename" => (
+                "draft",
+                "row-before",
+                "document.querySelector('section div').id='row-after'",
+            ),
+            "GET /rename-back" => (
+                "draft",
+                "row-after",
+                "document.querySelector('section div').id='row-before'",
+            ),
+            "GET /rename-uuid" => (
+                "draft",
+                "row-f01ca80b-c7e8-496a-b2da-e3e5a89cc4f0",
+                "document.querySelector('section div').id='row-067b5be1-a219-4304-bbde-36bf226e72fe'",
+            ),
+            "GET /rename-group" => (
+                "draft",
+                "row-before",
+                "document.querySelector('section').id='renamed'",
+            ),
+            _ => ("draft", "row-before", ""),
+        };
+        let section = if request.starts_with("GET /reload-") {
+            format!(
+                "f01ca80b-c7e8-496a-b2da-{:012x}",
+                loads.fetch_add(1, Ordering::Relaxed)
+            )
+        } else {
+            section.to_owned()
+        };
+        page(&format!(
+            r#"<style>
+            .save {{position:absolute;left:80px;top:80px;width:80px;height:40px}}
+            #float {{position:fixed;left:60px;top:60px;width:220px;height:100px;z-index:35}}
+            </style>
+            <section id="{section}"><div id="{wrapper}"><button class="save">OK</button></div></section><div id="float">Overlay</div>
+            <button id="go" style="position:absolute;top:300px" onclick="{click}">Change</button>"#
+        ))
+    });
+    let dir = tempfile::tempdir().unwrap();
+
+    for (name, route, drawer, expected) in [
+        ("one", "/one", false, 1),
+        ("add", "/add", false, 2),
+        ("one-again", "/one", false, 1),
+        ("drawer", "/add", true, 2),
+        ("reload-one", "/reload-one", false, 1),
+        ("reload-add", "/reload-add", false, 2),
+        ("reload-again", "/reload-one", false, 1),
+        ("reload-drawer", "/reload-add", true, 2),
+        ("neighbor", "/neighbor", false, 2),
+        ("other-profile", "/reload-add", false, 2),
+        ("rename", "/rename", false, 1),
+        ("rename-back", "/rename-back", false, 1),
+        ("rename-uuid", "/rename-uuid", false, 1),
+        ("rename-group", "/rename-group", true, 1),
+    ] {
+        let out = dir.path().join(name);
+        let drawer = if drawer {
+            r##"drawer_trigger = "#go""##
+        } else {
+            ""
+        };
+        let config = dir.path().join("overlay.toml");
+        let (viewport, theme) = if name == "other-profile" {
+            ("1311x790", "light")
+        } else {
+            ("1440x900", "dark")
+        };
+        fs::write(
+            &config,
+            format!(
+                r##"name = "duplicate overlay"
+base_url = "http://{}"
+themes = ["{theme}"]
+viewports = ["{viewport}"]
+[timeouts]
+network_quiet_ms = 80
+toast_window_ms = 250
+[[routes]]
+id = "entry"
+path = "{route}"
+ready_selector = "main"
+{drawer}
+[routes.chaos]
+mutate_trigger = "#go"
+"##,
+                server.address,
+            ),
+        )
+        .unwrap();
+        run_cli(
+            &[
+                "run",
+                "--no-axe",
+                "--chrome",
+                &chrome,
+                "--config",
+                config.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+                "--gitlab-codequality",
+                out.join("quality.json").to_str().unwrap(),
+            ],
+            1,
+        );
+        let report = read_json(out.join("report.json"));
+        if matches!(
+            name,
+            "add" | "reload-add" | "rename" | "rename-back" | "rename-uuid" | "rename-group"
+        ) {
+            let chaos = out.join("chaos");
+            run_cli(
+                &[
+                    "chaos",
+                    "--chrome",
+                    &chrome,
+                    "--config",
+                    config.to_str().unwrap(),
+                    "--out",
+                    chaos.to_str().unwrap(),
+                ],
+                (expected - 1) as i32,
+            );
+            let chaos = read_json(chaos.join("report.json"));
+            assert_eq!(chaos["findings"].as_array().unwrap().len(), expected - 1);
+        }
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(report["summary"]["errors"], expected, "{report}");
+        assert_eq!(findings.len(), expected, "{report}");
+        assert!(
+            findings.iter().all(|finding| {
+                finding["rule"] == "overlay_occlusion"
+                    && finding.get("id").is_some()
+                        == (expected == 1 || matches!(name, "neighbor" | "other-profile"))
+            }),
+            "{report}"
+        );
+        let quality = read_json(out.join("quality.json"));
+        assert_eq!(quality.as_array().unwrap().len(), expected);
+        if name == "neighbor" {
+            assert_eq!(findings[0]["control_context"], "#draft");
+            assert_eq!(findings[1]["control_context"], "#final");
+            assert_eq!(findings[0]["actual"], findings[1]["actual"]);
+            assert_ne!(findings[0]["id"], findings[1]["id"]);
+        }
+        if name == "other-profile" {
+            assert_eq!(findings[0]["viewport"], "1311x790");
+            assert_eq!(findings[0]["theme"], "light");
+            assert_eq!(findings[1]["viewport"], "1440x900");
+            assert_eq!(findings[1]["theme"], "dark");
+        }
+    }
+
+    let out = dir.path().join("diff");
+    for (before, after, counts) in [
+        ("one", "add", [1, 2]),
+        ("add", "one-again", [2, 1]),
+        ("reload-one", "reload-add", [1, 2]),
+        ("reload-add", "reload-again", [2, 1]),
+    ] {
+        run_cli(
+            &[
+                "diff",
+                "--base",
+                dir.path().join(before).to_str().unwrap(),
+                "--head",
+                dir.path().join(after).to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ],
+            1,
+        );
+        let diff = read_json(out.join("diff.json"));
+        assert_eq!(diff["new_findings"], serde_json::json!([]));
+        assert_eq!(diff["resolved_findings"], serde_json::json!([]));
+        let ambiguous = diff["ambiguous_findings"].as_array().unwrap();
+        assert_eq!(ambiguous.len(), 1);
+        for (index, side) in ["base", "head"].into_iter().enumerate() {
+            assert_eq!(ambiguous[0][side].as_array().unwrap().len(), counts[index]);
+        }
+        run_cli(
+            &[
+                "summary",
+                "--report",
+                out.join("diff.json").to_str().unwrap(),
+            ],
+            0,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Chromium path in POKE_TEST_CHROME"]
+fn map_covers_the_configured_profile_in_order() {
+    let chrome = env::var("POKE_TEST_CHROME").expect("POKE_TEST_CHROME");
+    let server = Server::start(|request| {
+        page(&format!(
+            r#"<h2>{request}</h2><script>
+            const theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+            document.querySelector('h2').textContent += ' ' + innerWidth + ' ' + theme;
+            </script>"#
+        ))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("poke.toml");
+    let p = |name| dir.path().join(name).to_str().unwrap().to_owned();
+    let long_route = "documents-pending-approval-overview";
+    for (viewports, themes) in [
+        (&["1300x800"][..], &["light"][..]),
+        (&["1300x800", "1536x900"][..], &["dark", "light"][..]),
+        (&["1536x900", "1300x800"][..], &["light", "dark"][..]),
+    ] {
+        fs::write(
+            &config,
+            format!(
+                r#"name = "profile"
+base_url = "http://{}"
+viewports = {viewports:?}
+themes = {themes:?}
+[timeouts]
+network_quiet_ms = 80
+[[routes]]
+id = "entry"
+path = "/"
+[[routes]]
+id = "{long_route}"
+path = "/next"
+"#,
+                server.address
+            ),
+        )
+        .unwrap();
+        let args = [
+            "--config",
+            config.to_str().unwrap(),
+            "--chrome",
+            &chrome,
+            "--out",
+        ];
+        let svg = p("map/uimap.svg");
+        run_cli(
+            &[&["map"][..], &args, &[&p("map"), "--svg", &svg]].concat(),
+            0,
+        );
+        run_cli(&[&["run", "--no-axe"][..], &args, &[&p("run")]].concat(), 0);
+        let map = read_json(p("map/uimap.json"));
+        let run = read_json(p("run/report.json"));
+        let expected: Vec<_> = viewports
+            .iter()
+            .flat_map(|viewport| {
+                themes.iter().flat_map(move |theme| {
+                    ["entry", long_route].map(|route| serde_json::json!([route, viewport, theme]))
+                })
+            })
+            .collect();
+        for pages in [&map["routes"], &run["pages"]] {
+            let pages = pages.as_array().unwrap();
+            let actual: Vec<_> = pages
+                .iter()
+                .map(|page| serde_json::json!([page["route_id"], page["viewport"], page["theme"]]))
+                .collect();
+            assert_eq!(actual, expected);
+            for page in pages {
+                let viewport = page["viewport"].as_str().unwrap();
+                let theme = page["theme"].as_str().unwrap();
+                let path = page["path"].as_str().unwrap();
+                let width = viewport.split_once('x').unwrap().0;
+                assert_eq!(page["headings"][1], format!("GET {path} {width} {theme}"));
+            }
+        }
+        let markdown = fs::read_to_string(p("map/UIMAP.md")).unwrap();
+        let svg = fs::read_to_string(svg).unwrap();
+        for row in &expected {
+            let route = row[0].as_str().unwrap();
+            let viewport = row[1].as_str().unwrap();
+            let theme = row[2].as_str().unwrap();
+            assert!(markdown.contains(&format!("**{viewport} · {theme}**")));
+            let profile = format!(" · {viewport} · {theme}");
+            let prefix: String = route.chars().take(44 - profile.chars().count()).collect();
+            assert!(svg.contains(&format!("{prefix}{profile}")));
+        }
+        assert_eq!(map["coverage"], run["summary"]["coverage"]);
+        assert_eq!(map["coverage"]["total_pages"], expected.len());
+    }
+}
+
+#[test]
+#[ignore = "requires Chromium path in POKE_TEST_CHROME"]
+fn toolbar_compares_outer_semantic_groups_and_real_layout_defects() {
+    let chrome = env::var("POKE_TEST_CHROME").expect("POKE_TEST_CHROME");
+    let server = Server::start(|request| {
+        let search = r#"<input type="search" aria-label="Search">"#;
+        let button = r#"<button type="button">List</button>"#;
+        let toggle = r#"<button type="button" aria-pressed="false">List</button>"#;
+        let group = format!(r#"<div role="group"><div>{toggle}{toggle}</div></div>"#);
+        let full = r#"<button type="button" style="height:32px">Export</button>"#;
+        let actions = format!(r#"<div role="group">{button}{full}</div>"#);
+        let contents = format!(
+            r#"<div style="width:max-content"><div role="group" style="display:contents">{full}{full}</div></div>"#
+        );
+        let groups = format!(
+            r#"<div role="group" style="width:auto;height:auto;display:flex">
+            <div role="group" style="height:28px;display:flex">{toggle}{toggle}</div>
+            <div role="group" style="height:32px;display:flex">{toggle}{toggle}</div></div>"#
+        );
+        let checkbox = r#"<button role="checkbox" aria-checked="false">Select</button>"#;
+        let aria_checkbox =
+            r#"<span role="checkbox" aria-checked="false" tabindex="0">Select</span>"#;
+        let native_checkbox = r#"<input type="checkbox" aria-label="Select another">"#;
+        let radio = |outer, inner| {
+            format!(
+                r#"<div role="radiogroup" aria-label="View" style="height:{outer}px">
+                <button role="radio" aria-checked="true" style="height:{inner}px">List</button>
+                <button role="radio" aria-checked="false" style="height:{inner}px">Grid</button></div>"#
+            )
+        };
+        let compact_radio = radio(34, 28);
+        let large_radio = radio(38, 32);
+        let field_case = request.strip_suffix("-reversed").unwrap_or(request);
+        let mut field_controls: Vec<&str> = match field_case {
+            "GET /mixed" | "GET /mixed-wrap" => vec![&compact_radio, checkbox, full, search],
+            "GET /checkboxes" => vec![aria_checkbox, native_checkbox, full, search],
+            "GET /mixed-buttons" => vec![checkbox, button, full, search],
+            "GET /mixed-outer" => vec![&large_radio, checkbox, full, search],
+            _ => Vec::new(),
+        };
+        if field_case != request {
+            field_controls.reverse();
+        }
+        let controls = match request {
+            _ if !field_controls.is_empty() => field_controls.concat(),
+            "GET /reverse" => format!(
+                r#"{search}<div role="tablist"><button role="tab">One</button><button role="tab">Two</button></div>"#
+            ),
+            "GET /standalone" => format!("{button}{search}"),
+            "GET /actions-first" => format!("{actions}{search}"),
+            "GET /actions-last" => format!("{search}{actions}"),
+            "GET /contents-first" => format!("{contents}{search}"),
+            "GET /contents-last" => format!("{search}{contents}"),
+            "GET /groups" => format!("{groups}{full}"),
+            "GET /inner-wrap" => format!(
+                r#"<div role="radiogroup" aria-label="View" style="flex-wrap:wrap;width:45px"><button role="radio" aria-checked="true">List</button><button role="radio" aria-checked="false">Grid</button></div>{search}"#
+            ),
+            _ => format!("{group}{search}"),
+        };
+        let wrapping = match field_case {
+            "GET /wrap" | "GET /mixed-wrap" => "width:180px;flex-wrap:wrap",
+            _ if !field_controls.is_empty() => "width:360px",
+            _ => "",
+        };
+        let second = if matches!(request, "GET /" | "GET /inner-wrap") {
+            format!(r#"<div role="toolbar" style="margin-top:50px">{full}{full}</div>"#)
+        } else {
+            String::new()
+        };
+        let outside = match field_case {
+            "GET /overlap" => r#"<p id="cover">Outside the landmark</p>"#,
+            "GET /mixed" => r#"<p id="cover" style="width:360px">Outside the landmark</p>"#,
+            _ => "",
+        };
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &format!(
+                r#"<!doctype html><html lang="en"><title>Toolbar</title>
+            <style>
+            [role=toolbar] {{display:flex;align-items:center;gap:12px;width:280px}}
+            [role=toolbar] > div {{height:34px;display:flex;align-items:center}}
+            button[role=radio] {{width:43px}}
+            button {{height:28px}} input {{height:32px;width:150px;box-sizing:border-box}}
+            [role=checkbox], input[type=checkbox] {{width:56px;margin:0}}
+            span[role=checkbox] {{height:28px}}
+            #cover {{position:fixed;top:50px;left:8px;width:43px;height:120px;z-index:30;background:white}}
+            </style><main><h1>Toolbar</h1><div role="toolbar" style="{wrapping}">{controls}</div>{second}</main>{outside}"#
+            ),
+        )
+    });
+    let height = Some("control height delta=4px");
+    let wrap = Some("wrapped_to_multiple_rows");
+    let outer_height = Some("control height delta=6px (min=32, max=38)");
+    let cases: &[(&str, &str, &[u32], Option<&str>)] = &[
+        ("group", "/", &[34, 32, 32, 32], None),
+        ("reverse", "/reverse", &[32, 34], None),
+        ("standalone", "/standalone", &[28, 32], height),
+        ("actions-first", "/actions-first", &[28, 32, 32], height),
+        ("actions-last", "/actions-last", &[32, 28, 32], height),
+        ("contents-first", "/contents-first", &[32, 32, 32], None),
+        ("contents-last", "/contents-last", &[32, 32, 32], None),
+        ("groups", "/groups", &[28, 32, 32], height),
+        ("wrap", "/wrap", &[34, 32], wrap),
+        ("inner-wrap", "/inner-wrap", &[34, 32, 32, 32], wrap),
+        ("overlap", "/overlap", &[34, 32], None),
+        ("mixed", "/mixed", &[34, 28, 32, 32], None),
+        ("mixed-reversed", "/mixed-reversed", &[32, 32, 28, 34], None),
+        ("checkboxes", "/checkboxes", &[28, 32, 32, 32], height),
+        (
+            "checkboxes-reversed",
+            "/checkboxes-reversed",
+            &[32, 32, 32, 28],
+            height,
+        ),
+        ("mixed-buttons", "/mixed-buttons", &[28, 28, 32, 32], height),
+        (
+            "mixed-buttons-reversed",
+            "/mixed-buttons-reversed",
+            &[32, 32, 28, 28],
+            height,
+        ),
+        (
+            "mixed-outer",
+            "/mixed-outer",
+            &[38, 28, 32, 32],
+            outer_height,
+        ),
+        (
+            "mixed-outer-reversed",
+            "/mixed-outer-reversed",
+            &[32, 32, 28, 38],
+            outer_height,
+        ),
+        ("mixed-wrap", "/mixed-wrap", &[34, 28, 32, 32], wrap),
+        (
+            "mixed-wrap-reversed",
+            "/mixed-wrap-reversed",
+            &[32, 32, 28, 34],
+            wrap,
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("poke.toml");
+    let mut profile = format!(
+        r#"name = "toolbar"
+base_url = "http://{}"
+themes = ["dark"]
+viewports = ["1440x900"]
+[timeouts]
+network_quiet_ms = 80
+"#,
+        server.address
+    );
+    for (id, path, _, _) in cases {
+        profile.push_str(&format!("[[routes]]\nid = {id:?}\npath = {path:?}\n"));
+    }
+    fs::write(&config, profile).unwrap();
+    for command in ["layout", "run"] {
+        let out = dir.path().join(command);
+        run_cli(
+            &[
+                command,
+                "--chrome",
+                &chrome,
+                "--config",
+                config.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ],
+            1,
+        );
+        let report = read_json(out.join("report.json"));
+        let pages = report["pages"].as_array().unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        for (page, &(id, _, expected_heights, expected_finding)) in pages.iter().zip(cases) {
+            assert_eq!(page["route_id"], id);
+            let actual: Vec<_> = findings
+                .iter()
+                .filter(|finding| {
+                    finding["route_id"] == id && finding["rule"] == "toolbar_wrap_or_height"
+                })
+                .map(|finding| finding["actual"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                actual.len(),
+                usize::from(expected_finding.is_some()),
+                "{id} {actual:?}"
+            );
+            if let Some(expected) = expected_finding {
+                assert!(actual[0].contains(expected), "{actual:?}");
+            }
+            let heights: Vec<_> = page["metrics"]["toolbar_controls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|control| control["height"].as_f64().unwrap() as u32)
+                .collect();
+            assert_eq!(heights, expected_heights, "{command} {id}");
+        }
+        assert_eq!(report["summary"]["pages_checked"], cases.len());
+        for (id, rule, actual) in [
+            ("overlap", "overlay_occlusion", "floating #cover"),
+            ("overlap", "axe_violation", "region:"),
+            ("mixed", "overlay_occlusion", "floating #cover"),
+            ("mixed", "axe_violation", "region:"),
+            ("mixed-reversed", "overlay_occlusion", "floating #cover"),
+            ("mixed-reversed", "axe_violation", "region:"),
+        ] {
+            assert!(
+                findings.iter().any(|finding| finding["route_id"] == id
+                    && finding["rule"] == rule
+                    && finding["actual"].as_str().unwrap().contains(actual)),
+                "{findings:?}"
+            );
+        }
+        for id in ["mixed", "mixed-reversed"] {
+            assert!(findings.iter().any(|finding| finding["route_id"] == id
+                && finding["rule"] == "overlay_occlusion"
+                && finding["selector"] == r#"button[role="checkbox"]"#));
+        }
+        for (name, route) in [("before.json", "group"), ("after.json", "inner-wrap")] {
+            let mut selected = report.clone();
+            let mut page = pages
+                .iter()
+                .find(|page| page["route_id"] == route)
+                .unwrap()
+                .clone();
+            page["route_id"] = serde_json::json!("toolbar");
+            selected["pages"] = serde_json::json!([page]);
+            fs::write(out.join(name), selected.to_string()).unwrap();
+        }
+        let diff = out.join("diff");
+        run_cli(
+            &[
+                "diff",
+                "--base",
+                out.join("before.json").to_str().unwrap(),
+                "--head",
+                out.join("after.json").to_str().unwrap(),
+                "--out",
+                diff.to_str().unwrap(),
+            ],
+            1,
+        );
+        let changes = read_json(diff.join("diff.json"));
+        let geometry = &changes["pages"][0]["dom_geometry_diff"];
+        assert_eq!(
+            geometry["toolbar_wrapped"],
+            serde_json::json!({"base":false,"head":true})
+        );
+        assert!(geometry.get("toolbar_control_count").is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires Chromium path in POKE_TEST_CHROME"]
+fn overlay_context_tracks_nested_controls_across_browser_reports() {
+    let chrome = env::var("POKE_TEST_CHROME").expect("POKE_TEST_CHROME");
+    let server = Server::start(|request| {
+        let row = if request == "GET /reverse" {
+            "row-c313d61a-75ff-4adf-9786-d0ad2f789ffe"
+        } else {
+            "row-4d08bcce-e989-452d-9587-81cf2135c074"
+        };
+        let control = |owner: &str, x: u32, repeats: &str| {
+            format!(
+                r#"<section id="{owner}" style="left:{x}px"><div id="{row}-{owner}"><button class="save">OK</button>{repeats}</div></section>"#
+            )
+        };
+        let empty = "";
+        let a = control("draft", 80, empty);
+        let b = r#"<div role="group" id="final" style="left:160px"><button class="save">OK</button></div>"#;
+        let root = r#"<button class="save" style="left:80px;top:80px">OK</button>"#;
+        let main_id = match request {
+            "GET /root-renamed" | "GET /reverse" => r#" id="workspace""#,
+            "GET /root-plain" => "",
+            _ => r#" id="page""#,
+        };
+        let controls = match request {
+            "GET /reverse" => format!("{b}{}", control("draft", 96, empty)),
+            "GET /one" => a,
+            "GET /renamed" => format!(
+                "{}{}",
+                control("review", 80, empty),
+                control("final", 176, empty)
+            ),
+
+            "GET /moved" => control("draft", 96, empty),
+            "GET /repeat" => control("draft", 80, r#"<button class="save">OK</button>"#),
+            "GET /redacted" => control("fixture%2Dsecret", 80, empty),
+            "GET /root" | "GET /root-renamed" | "GET /root-plain" => root.to_owned(),
+            "GET /root-pair" => format!("{root}{root}"),
+            "GET /root-control-id" => root.replace("class=", r#"id="action" class="#),
+            _ => format!("{a}{b}"),
+        };
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &format!(
+                r#"<!doctype html><html lang="en"><title>Context</title><style>
+                @layer base, utilities; @layer base {{ body {{margin:0}} main {{min-height:100vh;background:white;color:black}} }}
+                section, [role=group] {{position:absolute;top:80px}}
+                .save {{position:absolute;width:60px;height:40px}}
+                #float {{position:fixed;z-index:30;left:60px;top:60px;width:240px;height:100px}}
+                </style><main{main_id}><h1>Test page</h1>{controls}<div id="float">Overlay</div></main>"#
+            ),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let p = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let config = p("poke.toml");
+    let audit = |route: &str, command: &str| {
+        let out = p(route);
+        let quality = p(&format!("{route}/quality.json"));
+        fs::write(
+            &config,
+            format!(
+                r#"name = "contextual overlays"
+base_url = "http://{}"
+themes = ["dark"]
+viewports = ["1440x900"]
+[timeouts]
+network_quiet_ms = 80
+[setup.local_storage]
+context_fixture = "fixture-secret"
+[[routes]]
+id = "entry"
+path = "/{route}"
+"#,
+                server.address
+            ),
+        )
+        .unwrap();
+        run_cli(
+            &[
+                command,
+                "--no-axe",
+                "--chrome",
+                &chrome,
+                "--config",
+                &config,
+                "--out",
+                &out,
+                "--gitlab-codequality",
+                &quality,
+            ],
+            1,
+        );
+        let report = read_json(p(&format!("{route}/report.json")));
+        let quality = read_json(quality);
+        let findings = report["findings"].as_array().unwrap().clone();
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding["rule"] == "overlay_occlusion"),
+            "{report}"
+        );
+        assert_eq!(findings.len(), quality.as_array().unwrap().len());
+        for (finding, entry) in findings.iter().zip(quality.as_array().unwrap()) {
+            if let Some(id) = finding["id"].as_str() {
+                assert_eq!(entry["fingerprint"], id);
+            }
+        }
+        findings
+    };
+    let root = audit("root", "layout");
+    let plain = audit("root-plain", "layout");
+    let renamed_root = audit("root-renamed", "run");
+    assert_eq!(root.len(), 1);
+    assert_eq!(plain.len(), 1);
+    assert_eq!(renamed_root.len(), 1);
+    let root_id = plain[0]["id"].as_str().expect("context-free overlay ID");
+    for finding in [&root[0], &renamed_root[0]] {
+        assert_eq!(finding["id"], root_id, "{finding}");
+        assert!(finding.get("control_context").is_none());
+    }
+    let pair = audit("root-pair", "layout");
+    assert_eq!(pair.len(), 2);
+    assert!(
+        pair.iter()
+            .all(|finding| finding.get("id").is_none() && finding.get("control_context").is_none())
+    );
+    let own_id = audit("root-control-id", "layout");
+    assert_eq!(own_id[0]["selector"], "#action");
+    assert!(own_id[0]["id"].is_string());
+    assert!(own_id[0].get("control_context").is_none());
+
+    let both = audit("both", "layout");
+    assert_eq!(both.len(), 2);
+    let primary = both[0]["id"].as_str().expect("distinct primary ID");
+    let secondary = both[1]["id"].as_str().expect("distinct secondary ID");
+    assert_ne!(primary, secondary);
+    assert_eq!(both[0]["control_context"], "#draft");
+    assert_eq!(both[1]["control_context"], "#final");
+    assert_eq!(both[0]["selector"], both[1]["selector"]);
+    let reverse = audit("reverse", "run");
+    assert_eq!(reverse[0]["id"], secondary);
+    assert_eq!(reverse[1]["id"], primary);
+    let renamed = audit("renamed", "layout");
+    assert_eq!(renamed[1]["id"], secondary);
+    let one = audit("one", "layout");
+    assert_eq!(one[0]["id"], primary);
+    audit("moved", "layout");
+    let repeat = audit("repeat", "layout");
+    assert_eq!(repeat.len(), 2);
+    assert!(repeat.iter().all(|finding| finding.get("id").is_none()));
+    let masked = audit("redacted", "layout");
+    assert_eq!(masked.len(), 1);
+    assert!(masked[0].get("id").is_none());
+    assert_eq!(masked[0]["control_context"], "#[REDACTED]");
+    for name in ["report.json", "sheet.html", "quality.json"] {
+        let saved = fs::read_to_string(p(&format!("redacted/{name}"))).unwrap();
+        assert!(
+            !saved.contains("fixture-secret") && !saved.contains("fixture%2Dsecret"),
+            "{name}"
+        );
+    }
+
+    let compare = |base, head| {
+        let out = p("diff");
+        run_cli(
+            &[
+                "diff",
+                "--base",
+                &p(base),
+                "--head",
+                &p(head),
+                "--out",
+                &out,
+            ],
+            1,
+        );
+        run_cli(&["summary", "--report", &p("diff/diff.json")], 0);
+        read_json(p("diff/diff.json"))
+    };
+    let moved = compare("both", "reverse");
+    assert_eq!(
+        moved["changed_findings"].as_array().unwrap().len(),
+        1,
+        "{moved}"
+    );
+    assert_eq!(moved["changed_findings"][0]["id"], primary);
+    assert!(
+        fs::read_to_string(p("diff/diff.html"))
+            .unwrap()
+            .contains(primary)
+    );
+    assert_eq!(compare("one", "both")["new_findings"][0]["id"], secondary);
+    assert_eq!(
+        compare("both", "one")["resolved_findings"][0]["id"],
+        secondary
+    );
+    for (base, head) in [("both", "renamed"), ("renamed", "both")] {
+        let diff = compare(base, head);
+        assert_eq!(diff["changed_findings"].as_array().unwrap().len(), 1);
+        assert_eq!(diff["changed_findings"][0]["id"], secondary);
+        assert_eq!(diff["ambiguous_findings"].as_array().unwrap().len(), 1);
+        assert_eq!(diff["new_findings"], serde_json::json!([]));
+        assert_eq!(diff["resolved_findings"], serde_json::json!([]));
+        let html = fs::read_to_string(p("diff/diff.html")).unwrap();
+        assert!(html.contains("Ambiguous overlay matches (1)"));
+        assert!(html.contains("#draft") && html.contains("#review"));
+    }
+    for (base, head, head_count) in [
+        ("one", "repeat", 2),
+        ("repeat", "one", 1),
+        ("root", "root-pair", 2),
+        ("root-pair", "root", 1),
+    ] {
+        let diff = compare(base, head);
+        assert_eq!(
+            diff["ambiguous_findings"][0]["head"]
+                .as_array()
+                .unwrap()
+                .len(),
+            head_count
+        );
+        assert_eq!(diff["new_findings"], serde_json::json!([]));
+        assert_eq!(diff["resolved_findings"], serde_json::json!([]));
+    }
+    for (name, modern) in [("both", "reverse"), ("one", "both")] {
+        let path = p(&format!("{name}/report.json"));
+        let mut legacy = read_json(&path);
+        for finding in legacy["findings"].as_array_mut().unwrap() {
+            finding.as_object_mut().unwrap().remove("control_context");
+            finding.as_object_mut().unwrap().remove("id");
+        }
+        fs::write(path, legacy.to_string()).unwrap();
+        for (base, head) in [(name, modern), (modern, name)] {
+            let comparison = compare(base, head);
+            assert_eq!(
+                comparison["ambiguous_findings"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(comparison["new_findings"], serde_json::json!([]));
+            assert_eq!(comparison["resolved_findings"], serde_json::json!([]));
+        }
+    }
+    for (base, head) in [("one", "moved"), ("moved", "one")] {
+        let comparison = compare(base, head);
+        assert_eq!(comparison["changed_findings"].as_array().unwrap().len(), 1);
+        assert_eq!(comparison["new_findings"], serde_json::json!([]));
+        assert_eq!(comparison["resolved_findings"], serde_json::json!([]));
+    }
+}

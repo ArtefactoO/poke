@@ -1,7 +1,10 @@
+mod bindings;
+
 use super::{Routes, Strings, Token, arguments, expr, join_path, method, syntax, top_level};
 use anyhow::Result;
+use bindings::{FactoryMounts, token_id};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -98,6 +101,7 @@ pub(super) fn scan(path: &Path) -> Result<Routes> {
             .flat_map(|(_, tokens)| functions_in(tokens))
             .collect();
         let mut factories = FactoryMounts::default();
+        factories.index_wrappers(files.iter().map(|(_, tokens)| tokens.as_slice()));
         for (_, tokens) in files {
             factories.scan(tokens);
         }
@@ -189,95 +193,11 @@ fn functions_in<'a>(tokens: &'a [Token<'a>]) -> Functions<'a> {
         .collect()
 }
 
-#[derive(Default)]
-struct FactoryMounts<'a> {
-    handlers: BTreeMap<usize, usize>,
-    calls: BTreeSet<usize>,
-    names: BTreeSet<&'a str>,
-}
-
-impl<'a> FactoryMounts<'a> {
-    fn scan(&mut self, tokens: &[Token<'a>]) {
-        self.scan_scope(tokens, 0, tokens.len(), &BTreeMap::new(), 0);
-    }
-
-    fn scan_scope(
-        &mut self,
-        tokens: &[Token<'a>],
-        start: usize,
-        end: usize,
-        inherited: &BTreeMap<&'a str, usize>,
-        depth: usize,
-    ) {
-        if depth >= 64 {
-            return;
-        }
-        let mut bindings = inherited.clone();
-        for index in top_level(tokens, start, end) {
-            if let Some((name, rhs)) = factory_assignment(tokens, index, end) {
-                if call(tokens, rhs).is_some_and(|(_, _, close)| {
-                    close < end
-                        && tokens
-                            .get(close + 1)
-                            .is_none_or(|token| !matches!(token.text, "." | "[" | "(" | "+" | ","))
-                }) {
-                    bindings.insert(name, rhs);
-                } else {
-                    bindings.remove(name);
-                }
-            }
-            if index > 0
-                && tokens[index - 1].text == "."
-                && let Some((method @ ("Mount" | "Handle" | "HandleFunc"), open, close)) =
-                    call(tokens, index)
-                && let Some((handler, _)) =
-                    mount_handler(tokens, method, &arguments(tokens, open, close))
-                && let Some(factory) = call(tokens, handler)
-                    .map(|_| handler)
-                    .or_else(|| bindings.get(tokens[handler].text).copied())
-            {
-                self.handlers.insert(token_id(tokens, handler), factory);
-                self.calls.insert(token_id(tokens, factory));
-                self.names.insert(tokens[factory].text);
-            }
-            if let Some(close) = tokens[index].close {
-                self.scan_scope(tokens, index + 1, close, &bindings, depth + 1);
-            }
-        }
-    }
-
-    fn call_at(&self, tokens: &[Token<'_>], handler: usize) -> Option<usize> {
-        self.handlers.get(&token_id(tokens, handler)).copied()
-    }
-}
-
-fn token_id(tokens: &[Token<'_>], index: usize) -> usize {
-    tokens[index].text.as_ptr() as usize
-}
-
-fn factory_assignment<'a>(
-    tokens: &[Token<'a>],
-    index: usize,
-    end: usize,
-) -> Option<(&'a str, usize)> {
-    let name = tokens[index].text;
-    if !name.starts_with(|ch: char| ch == '_' || ch.is_alphabetic())
-        || (index > 0 && matches!(tokens[index - 1].text, "." | ","))
-    {
-        return None;
-    }
-    let rhs = match (tokens.get(index + 1)?.text, tokens.get(index + 2)?.text) {
-        (":", "=") => index + 3,
-        ("=", _) => index + 2,
-        _ => return None,
-    };
-    (rhs < end).then_some((name, rhs))
-}
-
 pub(super) fn parse(input: &str) -> Routes {
     let tokens = syntax(input);
     let mut routes = Routes::new();
     let mut factories = FactoryMounts::default();
+    factories.index_wrappers(std::iter::once(tokens.as_slice()));
     factories.scan(&tokens);
     walk(
         &tokens,
@@ -629,6 +549,23 @@ fn walk<'a>(
             index = body_end + 1;
             continue;
         }
+        if factories.wrappers.contains(&token_id(tokens, index))
+            && let Some((_, open, close)) = call(tokens, index)
+            && let [mux, (a, b), ..] = arguments(tokens, open, close).as_slice()
+            && mux.1 == mux.0 + 1
+            && let Some(pattern) = super::expression(tokens, *a, *b, &values)
+        {
+            let (method, path) = pattern.split_once(' ').unwrap_or(("ANY", &pattern));
+            if path.starts_with('/') {
+                for current in
+                    receiver_prefixes(tokens[mux.0].text, ancestry, &mounted, &mut Vec::new())
+                {
+                    add_mounted(routes, method, path, &current);
+                }
+            }
+            index = close + 1;
+            continue;
+        }
         if index >= 2
             && tokens[index - 1].text == "."
             && let Some((name, open, close)) = call(tokens, index)
@@ -716,7 +653,7 @@ fn walk<'a>(
         }
         if let Some((name, open, close)) = call(tokens, index)
             && !factories.calls.contains(&token_id(tokens, index))
-            && (index == 0 || tokens[index - 1].text != "func")
+            && (index == 0 || !matches!(tokens[index - 1].text, "func" | "."))
             && let Some(&(body_tokens, params, body, body_end)) = functions.get(name)
             && !calls.contains(&(body_tokens[body].text.as_ptr() as usize))
         {

@@ -1,7 +1,7 @@
 mod go;
 mod routes_json;
 mod ts;
-use ts::{definitions, mock, path_subject, ts_path};
+use ts::{definitions, mock};
 
 use crate::{
     adoption::{CiOptions, apply_waivers},
@@ -39,6 +39,7 @@ pub struct ContractConfig {
     router: Option<PathBuf>,
     routes_json: Option<PathBuf>,
     mock: Option<PathBuf>,
+    mock_routes_json: Option<PathBuf>,
     api_ref: Option<PathBuf>,
     uimap: Option<PathBuf>,
     ignore_prefix: Option<Vec<String>>,
@@ -47,12 +48,13 @@ pub struct ContractConfig {
 }
 
 impl ContractConfig {
-    fn paths(&mut self) -> [&mut Option<PathBuf>; 6] {
+    fn paths(&mut self) -> [&mut Option<PathBuf>; 7] {
         [
             &mut self.openapi,
             &mut self.router,
             &mut self.routes_json,
             &mut self.mock,
+            &mut self.mock_routes_json,
             &mut self.api_ref,
             &mut self.uimap,
         ]
@@ -76,6 +78,7 @@ impl ContractConfig {
             ("router", &self.router, true),
             ("routes_json", &self.routes_json, false),
             ("mock", &self.mock, true),
+            ("mock_routes_json", &self.mock_routes_json, false),
             ("api_ref", &self.api_ref, false),
             ("uimap", &self.uimap, false),
         ] {
@@ -90,6 +93,10 @@ impl ContractConfig {
                 }
             );
         }
+        ensure!(
+            self.mock.is_none() || self.mock_routes_json.is_none(),
+            "choose either contract.mock or contract.mock_routes_json"
+        );
         ensure!(
             self.api_ref_from_openapi != Some(true) || self.openapi.is_some(),
             "contract.api_ref_from_openapi requires contract.openapi"
@@ -115,6 +122,8 @@ pub struct Options {
     routes_json: Option<PathBuf>,
     #[arg(long)]
     mock: Option<PathBuf>,
+    #[arg(long, conflicts_with = "mock")]
+    mock_routes_json: Option<PathBuf>,
     #[arg(long)]
     api_ref: Option<PathBuf>,
     #[arg(long)]
@@ -316,8 +325,6 @@ fn top_level(tokens: &[Token<'_>], start: usize, end: usize) -> impl Iterator<It
     .take_while(move |&index| index < end)
 }
 
-type Branch = (Option<String>, Option<String>);
-
 type Strings = BTreeMap<String, String>;
 
 fn valid_method(value: &str) -> bool {
@@ -441,159 +448,6 @@ fn method(tokens: &[Token<'_>], a: usize, b: usize, values: &Strings) -> Option<
     valid_method(&value).then(|| value.to_ascii_uppercase())
 }
 
-fn predicate(
-    tokens: &[Token<'_>],
-    constants: &Strings,
-    relative: &Strings,
-    prefix: Option<&str>,
-) -> Branch {
-    if let Some(operator) =
-        top_level(tokens, 0, tokens.len()).find(|&i| matches!(tokens[i].text, "===" | "=="))
-        && operator > 0
-        && let Some(value) = expression(tokens, operator + 1, tokens.len(), constants)
-    {
-        let subject = tokens[operator - 1].text;
-        if matches!(subject, "method" | "Method") && valid_method(&value) {
-            return (Some(value.to_ascii_uppercase()), None);
-        }
-        if path_subject(subject, relative) {
-            return (
-                None,
-                ts_path(&value, ts::subject_prefix(subject, relative, prefix)),
-            );
-        }
-    }
-    if tokens.first().is_none_or(|token| token.text == "!") {
-        return (None, None);
-    }
-    if let Some(index) = tokens.iter().position(|token| token.text == "startsWith")
-        && index >= 2
-        && tokens[index - 1].text == "."
-        && path_subject(tokens[index - 2].text, relative)
-        && tokens.get(index + 1).and_then(|token| token.close) == Some(tokens.len() - 1)
-        && let Some(value) = expression(tokens, index + 2, tokens.len() - 1, constants)
-    {
-        let scoped = ts::subject_prefix(tokens[index - 2].text, relative, prefix);
-        // A trailing slash denotes the base of a path family.
-        return (None, ts_path(&value, scoped));
-    }
-    static MATCHER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"\(\?<[^>]+>[^/]*\)|\(\[\^/\]\+\)|\[\^/\]\+|\([^/]+\)|\\[dw]\+|\\d\{[0-9,]+\}|\.\+"#,
-        )
-        .unwrap()
-    });
-    for window in tokens.windows(5) {
-        let regex_arg = if window[1].text == "."
-            && matches!(window[2].text, "test" | "exec")
-            && window[3].text == "("
-            && path_subject(window[4].text, relative)
-        {
-            Some((window[0].text, window[4].text))
-        } else if window[1].text == "."
-            && window[2].text == "match"
-            && window[3].text == "("
-            && path_subject(window[0].text, relative)
-        {
-            Some((window[4].text, window[0].text))
-        } else {
-            None
-        };
-        if let Some((value, subject)) = regex_arg
-            && let Some((pattern, _flags)) =
-                value.strip_prefix('/').and_then(|v| v.rsplit_once('/'))
-        {
-            let path = MATCHER
-                .replace_all(
-                    pattern.trim_start_matches('^').trim_end_matches('$'),
-                    ":param",
-                )
-                .replace(r"\/", "/");
-            if path.starts_with('/')
-                && path.split('/').nth(1) != Some(":param")
-                && !pattern.contains('|')
-            {
-                return (
-                    None,
-                    ts_path(&path, ts::subject_prefix(subject, relative, prefix)),
-                );
-            }
-        }
-    }
-    (None, None)
-}
-
-fn predicate_with_indices(
-    tokens: &[Token<'_>],
-    start: usize,
-    end: usize,
-    constants: &Strings,
-    relative: &Strings,
-    prefix: Option<&str>,
-) -> Branch {
-    let term = tokens[start..end]
-        .iter()
-        .map(|token| Token {
-            text: token.text,
-            close: token.close.and_then(|close| close.checked_sub(start)),
-        })
-        .collect::<Vec<_>>();
-    predicate(&term, constants, relative, prefix)
-}
-
-fn branches(
-    tokens: &[Token<'_>],
-    mut start: usize,
-    mut end: usize,
-    constants: &Strings,
-    relative: &Strings,
-    prefix: Option<&str>,
-) -> BTreeSet<Branch> {
-    while start < end && tokens[start].text == "(" && tokens[start].close == Some(end - 1) {
-        start += 1;
-        end -= 1;
-    }
-    let join = |op| top_level(tokens, start, end).filter(move |&index| tokens[index].text == op);
-    let mut alternatives = join("||").peekable();
-    if alternatives.peek().is_some() {
-        let mut combined = BTreeSet::new();
-        for boundary in alternatives.chain(std::iter::once(end)) {
-            combined.extend(branches(
-                tokens, start, boundary, constants, relative, prefix,
-            ));
-            start = boundary + 1;
-        }
-        return combined;
-    }
-    let mut terms = join("&&").peekable();
-    if terms.peek().is_none() {
-        return BTreeSet::from([predicate_with_indices(
-            tokens, start, end, constants, relative, prefix,
-        )]);
-    }
-
-    let mut combined = BTreeSet::from([(None, None)]);
-    for boundary in terms.by_ref().chain(std::iter::once(end)) {
-        let next = branches(tokens, start, boundary, constants, relative, prefix);
-        let mut intersection = BTreeSet::new();
-        for (method, path) in &combined {
-            for (other_method, other_path) in &next {
-                if (method.is_none() || other_method.is_none() || method == other_method)
-                    && (path.is_none() || other_path.is_none() || path == other_path)
-                {
-                    intersection.insert((
-                        method.clone().or_else(|| other_method.clone()),
-                        path.clone().or_else(|| other_path.clone()),
-                    ));
-                }
-            }
-        }
-        combined = intersection;
-        start = boundary + 1;
-    }
-    combined
-}
-
 fn uimap(input: &str) -> Result<Routes> {
     let map: Value =
         serde_json::from_str(input).map_err(|_| anyhow::anyhow!("invalid UIMAP JSON"))?;
@@ -662,11 +516,21 @@ pub fn run(opts: Options) -> Result<u8> {
         .transpose()?
         .unwrap_or_default();
     let config = shared.contract.unwrap_or_default();
+    let (mock_path, mock_json_path) = if opts.mock.is_some() || opts.mock_routes_json.is_some() {
+        (opts.mock, opts.mock_routes_json)
+    } else {
+        (config.mock, config.mock_routes_json)
+    };
+    ensure!(
+        mock_path.is_none() || mock_json_path.is_none(),
+        "choose either contract.mock or contract.mock_routes_json"
+    );
     let input = ContractConfig {
         openapi: opts.openapi.or(config.openapi),
         router: opts.router.or(config.router),
         routes_json: opts.routes_json.or(config.routes_json),
-        mock: opts.mock.or(config.mock),
+        mock: mock_path,
+        mock_routes_json: mock_json_path,
         api_ref: opts.api_ref.or(config.api_ref),
         uimap: opts.uimap.or(config.uimap),
         ignore_prefix: opts.ignore_prefix.or(config.ignore_prefix),
@@ -690,6 +554,7 @@ pub fn run(opts: Options) -> Result<u8> {
     );
     ensure!(
         input.mock.is_some()
+            || input.mock_routes_json.is_some()
             || input.api_ref.is_some()
             || input.uimap.is_some()
             || from_openapi
@@ -706,9 +571,15 @@ pub fn run(opts: Options) -> Result<u8> {
     let routes_json = input
         .routes_json
         .as_deref()
-        .map(routes_json::read)
+        .map(|path| routes_json::read(path, "--routes-json"))
         .transpose()?;
     let mock = input.mock.as_deref().map(mock).transpose()?;
+    let incomplete_mock = mock.as_ref().is_some_and(BTreeSet::is_empty);
+    let mock_routes = input
+        .mock_routes_json
+        .as_deref()
+        .map(|path| routes_json::read(path, "--mock-routes-json"))
+        .transpose()?;
     let doc = if from_openapi {
         open.clone()
     } else {
@@ -720,6 +591,7 @@ pub fn run(opts: Options) -> Result<u8> {
     };
     let live = input
         .uimap
+        .as_ref()
         .map(|p| uimap(&fs::read_to_string(p)?))
         .transpose()?;
     let ignored = input.ignore_prefix.unwrap_or_else(|| {
@@ -733,6 +605,7 @@ pub fn run(opts: Options) -> Result<u8> {
         ("router", go),
         ("routes_json", routes_json),
         ("mock", mock),
+        ("mock_routes_json", mock_routes),
         ("api_ref", doc),
         ("uimap", live),
     ]
@@ -755,7 +628,7 @@ pub fn run(opts: Options) -> Result<u8> {
     let mut findings = Vec::new();
     if empty_router
         && (sources.contains_key("uimap")
-            || ["openapi", "mock", "api_ref"]
+            || ["openapi", "mock", "mock_routes_json", "api_ref"]
                 .into_iter()
                 .any(|name| sources.get(name).is_some_and(|routes| !routes.is_empty())))
     {
@@ -766,6 +639,12 @@ pub fn run(opts: Options) -> Result<u8> {
             detail: "No routes found in the Go router source. Verify the input path.".into(),
         });
     }
+    findings.extend(incomplete_mock.then(|| Finding {
+        rule: "contract_incomplete_source",
+        severity: "warning",
+        endpoint: "mock".into(),
+        detail: "Static mock extraction is incomplete. Use a verified --mock-routes-json inventory to check for missing routes.".into(),
+    }));
     let implemented_routes: Routes = ["router", "routes_json"]
         .into_iter()
         .filter_map(|name| sources.get(name))
@@ -810,6 +689,11 @@ pub fn run(opts: Options) -> Result<u8> {
     for (source, orphan, missing) in [
         ("mock", "contract_mock_orphan", "contract_mock_missing"),
         (
+            "mock_routes_json",
+            "contract_mock_orphan",
+            "contract_mock_missing",
+        ),
+        (
             "api_ref",
             "contract_apiref_orphan",
             "contract_apiref_missing",
@@ -828,10 +712,14 @@ pub fn run(opts: Options) -> Result<u8> {
                 "error",
                 &format!("{source} endpoint absent from backend"),
             );
-            if !missing.is_empty() {
+            if !missing.is_empty() && !(source == "mock" && incomplete_mock) {
                 compare(
                     &mut findings,
-                    &backend_api,
+                    if source == "mock_routes_json" {
+                        &backend
+                    } else {
+                        &backend_api
+                    },
                     |method, path| {
                         coverage(routes, method, path, false)
                             || (from_openapi
@@ -853,8 +741,37 @@ pub fn run(opts: Options) -> Result<u8> {
         "warnings": findings.iter().filter(|finding| finding["severity"] == "warning").count(),
         "suppressed": suppressed.len()
     });
+    let source_inputs = [
+        ("openapi", &input.openapi),
+        ("router", &input.router),
+        ("routes_json", &input.routes_json),
+        ("mock", &input.mock),
+        ("mock_routes_json", &input.mock_routes_json),
+        (
+            "api_ref",
+            if from_openapi {
+                &input.openapi
+            } else {
+                &input.api_ref
+            },
+        ),
+        ("uimap", &input.uimap),
+    ]
+    .into_iter()
+    .filter_map(|(name, path)| path.as_ref().map(|path| (name, path)))
+    .collect::<BTreeMap<_, _>>();
+    let static_sources = ["router", "mock", "api_ref"]
+        .into_iter()
+        .filter(|&source| sources.contains_key(source) && !(source == "api_ref" && from_openapi))
+        .collect::<Vec<_>>();
     let mut report = json!({
-        "summary": summary, "metadata": {"openapi_scope": scope}, "openapi_scope": scope,
+        "summary": summary, "metadata": {
+            "openapi_scope": scope,
+            "source_inputs": source_inputs,
+            "static_sources": static_sources,
+            "mock_reverse_check_skipped": incomplete_mock,
+            "api_ref_from_openapi": from_openapi,
+        }, "openapi_scope": scope,
         "findings": findings, "suppressed": suppressed
     });
     redactions.apply(&mut report);
@@ -868,6 +785,15 @@ pub fn run(opts: Options) -> Result<u8> {
     );
     for (source, count) in &counts {
         md.push_str(&format!("- {source}: {count} routes\n"));
+    }
+    if !static_sources.is_empty() {
+        md.push_str(&format!(
+            "\nStatic extraction ({}): only supported syntax is counted. Coverage may be incomplete.\n",
+            static_sources.join(", ")
+        ));
+    }
+    if incomplete_mock {
+        md.push_str("Backend-to-mock comparison skipped. The static mock yielded no routes.\n");
     }
     md.push('\n');
     md.push_str(&findings_md(&report["findings"]));

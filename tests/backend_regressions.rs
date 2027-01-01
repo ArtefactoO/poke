@@ -42,6 +42,231 @@ fn rule(report: &Value, rule: &str) -> bool {
 }
 
 #[test]
+fn report_diff_distinguishes_coverage_from_finding_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let out = root.join("diff");
+    let base_path = root.join("base.json");
+    let head_path = root.join("head.json");
+    image::RgbImage::new(1, 1)
+        .save(root.join("shot.png"))
+        .unwrap();
+    let screen = |route: &str, viewport: &str, theme: &str| json!({"route_id":route, "viewport":viewport, "theme":theme});
+    let page = |mut screen: Value| {
+        screen["screenshot"] = json!("shot.png");
+        screen["metrics"] = json!({"overflow_x": 0});
+        screen
+    };
+    let finding = |mut screen: Value, actual: &str| {
+        screen["rule"] = json!("toolbar_wrap_or_height");
+        screen["severity"] = json!("error");
+        screen["actual"] = json!(actual);
+        screen
+    };
+    let audit = |pages: &[Value], findings: &[Value]| {
+        json!({"schema_version":1, "summary":{"errors":findings.len()},
+               "pages":pages, "findings":findings})
+    };
+    let compare = |base: &Value, head: &Value, code| {
+        fs::write(&base_path, base.to_string()).unwrap();
+        fs::write(&head_path, head.to_string()).unwrap();
+        status(
+            &poke()
+                .args(["diff", "--base"])
+                .arg(&base_path)
+                .arg("--head")
+                .arg(&head_path)
+                .arg("--out")
+                .arg(&out)
+                .output()
+                .unwrap(),
+            code,
+        );
+    };
+
+    let desktop = screen("orders", "1440x900", "light");
+    let mobile = screen("orders", "360x800", "light");
+    let dark = screen("orders", "360x800", "dark");
+    let renamed = screen("renamed", "360x800", "light");
+    let settings = screen("settings", "1440x900", "light");
+    let old = finding(desktop.clone(), "old height");
+    let new = finding(desktop.clone(), "new height");
+    let unchanged = finding(desktop.clone(), "wrapped");
+    let skipped = finding(mobile.clone(), "<old & mobile>");
+    let added = finding(dark.clone(), "<new & dark>");
+    let base = audit(
+        &[
+            page(desktop.clone()),
+            page(mobile.clone()),
+            page(settings.clone()),
+        ],
+        &[old.clone(), unchanged.clone(), skipped.clone()],
+    );
+    let mut head = audit(
+        &[page(settings), page(dark.clone()), page(desktop.clone())],
+        &[added.clone(), unchanged, new.clone()],
+    );
+
+    compare(&base, &head, 1);
+    let changes = report(&out, "diff.json");
+    assert_eq!(
+        changes["removed_pages"],
+        json!([["orders", "360x800", "light"]])
+    );
+    assert_eq!(
+        changes["added_pages"],
+        json!([["orders", "360x800", "dark"]])
+    );
+    assert_eq!(changes["resolved_findings"], json!([old]));
+    assert_eq!(changes["new_findings"], json!([new]));
+    assert_eq!(
+        changes["uncompared_findings"],
+        json!({"base":[skipped], "head":[added]})
+    );
+    let html = fs::read_to_string(out.join("diff.html")).unwrap();
+    for escaped in ["&lt;old &amp; mobile&gt;", "&lt;new &amp; dark&gt;"] {
+        assert!(html.contains(escaped));
+    }
+    assert!(html.contains("Uncompared findings from base (1)"));
+    assert!(html.contains("Uncompared findings from head (1)"));
+    assert!(!html.contains("<new & dark>"));
+
+    head["pages"].as_array_mut().unwrap().reverse();
+    compare(&base, &head, 1);
+    assert_eq!(report(&out, "diff.json"), changes);
+    let fixed = audit(&[page(desktop), page(mobile.clone())], &[]);
+    compare(&base, &fixed, 0);
+    assert!(
+        report(&out, "diff.json")["resolved_findings"]
+            .as_array()
+            .unwrap()
+            .contains(&skipped)
+    );
+
+    let base = audit(&[page(mobile)], std::slice::from_ref(&skipped));
+    for (only, visual_pairs) in [(dark, 0), (renamed, 1)] {
+        let next = finding(only.clone(), "new error");
+        let head = audit(&[page(only)], std::slice::from_ref(&next));
+        compare(&base, &head, 1);
+        let changes = report(&out, "diff.json");
+        assert_eq!(changes["pages"].as_array().unwrap().len(), visual_pairs);
+        assert_eq!(changes["resolved_findings"], json!([]));
+        assert_eq!(changes["new_findings"], json!([]));
+        assert_eq!(
+            changes["uncompared_findings"],
+            json!({"base":[skipped], "head":[next]})
+        );
+    }
+
+    let files = [out.join("diff.json"), out.join("diff.html")];
+    let previous = files.each_ref().map(|file| fs::read(file).unwrap());
+    let assert_rejected = |invalid: &Value| {
+        for (left, right) in [(invalid, &base), (&base, invalid)] {
+            compare(left, right, 2);
+            assert_eq!(
+                files.each_ref().map(|file| fs::read(file).unwrap()),
+                previous
+            );
+        }
+    };
+    for rule in ["route_timeout", "route_error", "setup_error"] {
+        let mut incomplete = base.clone();
+        incomplete["summary"]["pages_checked"] = json!(1);
+        incomplete["findings"][0]["rule"] = json!(rule);
+        assert_rejected(&incomplete);
+        incomplete["pages"] = json!([]);
+        assert_rejected(&incomplete);
+    }
+
+    let mut invalid = base.clone();
+    invalid["summary"]["pages_checked"] = json!(0);
+    assert_rejected(&invalid);
+    invalid["summary"]["pages_checked"] = json!(1);
+    invalid["pages"][0] = Value::Null;
+    assert_rejected(&invalid);
+    invalid["pages"] = json!([]);
+    invalid["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pages_checked");
+    assert_rejected(&invalid);
+    for checked in [json!(0), json!(-1), json!(1.5), json!("1"), Value::Null] {
+        invalid["summary"]["pages_checked"] = checked;
+        assert_rejected(&invalid);
+    }
+}
+
+#[test]
+fn report_diff_accepts_completed_audits_without_visual_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let out = root.join("diff");
+    let clean = json!({
+        "schema_version":1, "summary":{"pages_checked":1, "errors":0}, "pages":[], "findings":[]
+    });
+    let finding = json!({
+        "route_id":"orders", "viewport":"1440x900", "theme":"dark",
+        "rule":"chaos_focus_lost_resize", "severity":"error", "actual":"<lost & resized>"
+    });
+    let mut errors = clean.clone();
+    errors["summary"]["errors"] = json!(2);
+    errors["findings"] = json!([finding, finding]);
+    let mut layout = clean.clone();
+    layout["pages"] = json!([{"route_id":"orders", "viewport":"1440x900", "theme":"dark"}]);
+
+    for (base, head) in [
+        (&clean, &clean),
+        (&clean, &errors),
+        (&errors, &clean),
+        (&errors, &errors),
+        (&clean, &layout),
+        (&layout, &clean),
+        (&errors, &layout),
+        (&layout, &errors),
+    ] {
+        fs::write(root.join("base.json"), base.to_string()).unwrap();
+        fs::write(root.join("head.json"), head.to_string()).unwrap();
+        status(
+            &poke()
+                .current_dir(root)
+                .args([
+                    "diff",
+                    "--base",
+                    "base.json",
+                    "--head",
+                    "head.json",
+                    "--out",
+                    "diff",
+                ])
+                .output()
+                .unwrap(),
+            i32::from(head["summary"]["errors"] == 2),
+        );
+        let changes = report(&out, "diff.json");
+        for field in ["pages", "new_findings", "resolved_findings"] {
+            assert_eq!(changes[field], json!([]));
+        }
+        assert_eq!(
+            changes["uncompared_findings"],
+            json!({"base":base["findings"], "head":head["findings"]})
+        );
+        let html = fs::read_to_string(out.join("diff.html")).unwrap();
+        assert!(html.contains("New findings (0)"));
+        assert!(html.contains("Resolved findings (0)"));
+        for (side, input) in [("base", base), ("head", head)] {
+            let count = input["findings"].as_array().unwrap().len();
+            assert!(html.contains(&format!("Uncompared findings from {side} ({count})")));
+        }
+        let errors = base["summary"]["errors"].as_u64().unwrap()
+            + head["summary"]["errors"].as_u64().unwrap();
+        assert_eq!(
+            html.matches("&lt;lost &amp; resized&gt;").count() as u64,
+            errors
+        );
+    }
+}
+
+#[test]
 fn baseline_rejects_incomplete_audits_without_overwriting_the_reference() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -2517,4 +2742,595 @@ func register(r Router) { r.Post("/api/items", handler) }"#,
         run("partial", &[], 1),
         ["GET /api/items/:param", "POST /api/items"]
     );
+}
+
+#[test]
+fn overlay_diff_matches_observations_and_keeps_ambiguous_occurrences() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    image::RgbImage::new(1, 1)
+        .save(root.join("shot.png"))
+        .unwrap();
+    let finding = |actual: Value| {
+        json!({
+            "rule":"overlay_occlusion", "severity":"error", "route_id":"orders",
+            "viewport":"360x800", "theme":"light", "selector":"#save", "actual":actual,
+            "id":"untrusted",
+        })
+    };
+    let audit = |findings: &[Value]| {
+        json!({
+            "schema_version":1, "summary":{"errors":findings.len()}, "findings":findings,
+            "pages":[{"route_id":"orders","viewport":"360x800","theme":"light","screenshot":"shot.png"}],
+        })
+    };
+    let compare = |base: &[Value], head: &[Value]| {
+        for (name, findings) in [("base.json", base), ("head.json", head)] {
+            fs::write(root.join(name), audit(findings).to_string()).unwrap();
+        }
+        status(
+            &poke()
+                .current_dir(root)
+                .args([
+                    "diff",
+                    "--base",
+                    "base.json",
+                    "--head",
+                    "head.json",
+                    "--out",
+                    "diff",
+                ])
+                .output()
+                .unwrap(),
+            i32::from(!head.is_empty()),
+        );
+        report(&root.join("diff"), "diff.json")
+    };
+
+    let mut id = Value::Null;
+    for (before, after) in [(json!("24px"), json!("12px")), (json!(24), json!(12))] {
+        let before = finding(before);
+        let after = finding(after);
+        for (base, head, direction) in [
+            (&before, &after, "decreased"),
+            (&after, &before, "increased"),
+        ] {
+            let comparison = compare(std::slice::from_ref(base), std::slice::from_ref(head));
+            let changed = &comparison["changed_findings"];
+            assert_eq!(changed.as_array().unwrap().len(), 1);
+            assert_eq!(changed[0]["measurement_change"], direction);
+            assert_eq!(changed[0]["base"], *base);
+            assert_eq!(changed[0]["head"], *head);
+            assert_eq!(comparison["new_findings"], json!([]));
+            assert_eq!(comparison["resolved_findings"], json!([]));
+            if id.is_null() {
+                id = changed[0]["id"].clone();
+            }
+            assert_eq!(changed[0]["id"], id);
+            assert_ne!(id, "untrusted");
+        }
+    }
+
+    let before = finding(json!("center (12,20) occluded by floating #owner<&"));
+    let after = finding(json!("center (25,30) occluded by floating #owner<&"));
+    let base = std::slice::from_ref(&before);
+    let comparison = compare(base, std::slice::from_ref(&after));
+    assert_ne!(comparison["changed_findings"][0]["id"], id);
+    assert!(
+        comparison["changed_findings"][0]
+            .get("measurement_change")
+            .is_none()
+    );
+    let html = fs::read_to_string(root.join("diff/diff.html")).unwrap();
+    assert!(html.contains("center (12,20) occluded by floating #owner&lt;&amp;"));
+    assert!(html.contains("center (25,30) occluded by floating #owner&lt;&amp;"));
+    let mut before_expected = before.clone();
+    before_expected["expected"] = json!("old<&");
+    let mut after_expected = before.clone();
+    after_expected["expected"] = json!("new<&");
+    let mut comparison = compare(&[before_expected], &[after_expected]);
+    assert_eq!(comparison["changed_findings"].as_array().unwrap().len(), 1);
+    let html = fs::read_to_string(root.join("diff/diff.html")).unwrap();
+    assert!(
+        html.contains("old&lt;&amp;") && html.contains("new&lt;&amp;"),
+        "{html}"
+    );
+    let summary_file = root.join("summary-diff.json");
+    let summarize = |comparison: &Value, code| {
+        fs::write(&summary_file, comparison.to_string()).unwrap();
+        let output = poke()
+            .args(["summary", "--report"])
+            .arg(&summary_file)
+            .output()
+            .unwrap();
+        status(&output, code);
+        assert_eq!(output.stdout.is_empty(), code == 2);
+    };
+    comparison["changed_findings"][0]["base"]["severity"] = json!("warning");
+    comparison["base_summary"]["warnings"] = json!(1);
+    comparison["base_summary"]["errors"] = json!(0);
+    summarize(&comparison, 0);
+    comparison["head_summary"]["errors"] = json!(0);
+    summarize(&comparison, 2);
+    comparison["head_summary"]["errors"] = json!(1);
+    comparison["base_summary"]["warnings"] = json!(0);
+    summarize(&comparison, 2);
+    assert_eq!(compare(base, base)["changed_findings"], json!([]));
+    assert_eq!(compare(base, &[])["resolved_findings"], json!(base));
+
+    let mut other_control = after.clone();
+    other_control["selector"] = json!("#cancel");
+    let other_owner = finding(json!("center (25,30) occluded by floating #other"));
+    for other in [other_control, other_owner] {
+        let comparison = compare(base, std::slice::from_ref(&other));
+        assert_eq!(comparison["new_findings"], json!([other]));
+        assert_eq!(comparison["resolved_findings"], json!(base));
+        assert_eq!(comparison["changed_findings"], json!([]));
+    }
+
+    let comparison = compare(base, &[after.clone(), before.clone()]);
+    assert_eq!(
+        comparison["ambiguous_findings"][0]["head"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for field in ["new_findings", "resolved_findings", "changed_findings"] {
+        assert_eq!(comparison[field], json!([]));
+    }
+    assert_eq!(comparison, compare(base, &[before.clone(), after]));
+    assert_eq!(
+        compare(base, &[before.clone(), before.clone()])["ambiguous_findings"][0]["head"],
+        json!([before, before])
+    );
+}
+
+#[test]
+fn saved_summary_limits_examples_and_rejects_malformed_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.json");
+    let mut findings: Vec<_> = (0..30)
+        .map(|_| {
+            json!({
+                "rule":"overlay_occlusion", "severity":"error", "actual":"PRIVATE_DETAIL",
+                "selector":format!("#save\u{1b}{}", "a".repeat(900)),
+                "route_id":"orders", "viewport":"360x800", "theme":"light"
+            })
+        })
+        .collect();
+    findings.extend((0..10).map(|i| json!({"rule":format!("rule_{i}"), "severity":"warning"})));
+    let mut report = json!({
+        "schema_version":1, "pages":[], "findings":findings,
+        "summary":{"pages_checked":1,"errors":30,"warnings":10},
+    });
+    let summarize = |value: &Value| {
+        fs::write(&file, value.to_string()).unwrap();
+        poke()
+            .args(["summary", "--report"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let output = summarize(&report);
+    status(&output, 0);
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    for phrase in [
+        "40 (30 errors, 10 warnings)",
+        "+29 more occurrences",
+        "+3 groups (3 occurrences)",
+        "Full result:",
+    ] {
+        assert!(text.contains(phrase), "{text}");
+    }
+    assert!(!text.contains("PRIVATE_DETAIL"));
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.len() < 2000, "{text}");
+    report["findings"].as_array_mut().unwrap().reverse();
+    assert_eq!(summarize(&report).stdout, output.stdout);
+
+    report["findings"][0]["rule"] = json!("route_timeout");
+    let output = summarize(&report);
+    status(&output, 0);
+    assert!(output.stdout.starts_with(b"Incomplete audit"));
+    report["summary"]["errors"] = json!(0);
+    let output = summarize(&report);
+    status(&output, 2);
+    assert!(output.stdout.is_empty());
+    status(
+        &summarize(&json!({"schema_version":1,"regressions":[],"summary":{"regressions":0}})),
+        2,
+    );
+}
+
+#[test]
+fn saved_diff_summary_checks_each_side_against_observations() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("diff.json");
+    let summarize = |comparison: &Value, code| {
+        fs::write(&file, comparison.to_string()).unwrap();
+        let output = poke()
+            .args(["summary", "--report"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        status(&output, code);
+        if code == 2 {
+            assert!(output.stdout.is_empty());
+        }
+    };
+    let error = json!({"rule":"overlay_occlusion", "severity":"error"});
+    let warning = json!({"rule":"layout", "severity":"warning"});
+    let shared = json!({
+        "schema_version":1, "base":"localhost", "head":"localhost",
+        "pages":[{"base_route_id":"root","head_route_id":"root","viewport":"800x600","theme":"light"}],
+        "added_pages":[], "removed_pages":[["mobile","360x800","light"]],
+        "base_summary":{"pages_checked":2,"errors":2,"warnings":1},
+        "head_summary":{"pages_checked":1,"errors":2,"warnings":0},
+        "new_findings":[], "resolved_findings":[],
+        "ambiguous_findings":[{"base":[error],"head":[error,error]}],
+        "uncompared_findings":{"base":[warning],"head":[]}
+    });
+    summarize(&shared, 0); // One unchanged base error is only in the totals.
+    for (side, field, value) in [
+        ("base_summary", "pages_checked", 1),
+        ("base_summary", "warnings", 0),
+        ("head_summary", "errors", 1),
+    ] {
+        let mut bad = shared.clone();
+        bad[side][field] = json!(value);
+        summarize(&bad, 2);
+    }
+    let mut chaos = shared;
+    chaos["pages"] = json!([]);
+    chaos["removed_pages"] = json!([]);
+    chaos["base_summary"] = json!({"pages_checked":1,"errors":0,"warnings":0});
+    chaos["ambiguous_findings"] = json!([]);
+    chaos["uncompared_findings"] = json!({"base":[],"head":[error,error]});
+    summarize(&chaos, 0);
+    chaos["uncompared_findings"]["head"] = json!([error]);
+    summarize(&chaos, 2);
+    chaos.as_object_mut().unwrap().remove("head_summary");
+    summarize(&chaos, 0);
+}
+
+#[test]
+fn contract_only_binds_go_methods_that_forward_the_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("bind.go"),
+        r#"
+package example
+import "net/http"
+func (r *Router) bind(mux *http.ServeMux, pattern string, handler http.HandlerFunc) {
+    mux.HandleFunc(pattern, middleware(handler))
+
+}
+func (r *Router) grouped(mux *http.ServeMux, pattern, action, role string, ops bool) {
+    mux.HandleFunc(pattern, middleware(role))
+}
+func (r *Router) extended(mux *http.ServeMux, pattern, action, role string, ops bool, risk, priority int) {
+    mux.HandleFunc(pattern, middleware(role))
+}
+func (r *Router) wrong(mux *http.ServeMux, pattern, action, role string, ops bool) {
+    mux.HandleFunc(action, middleware(role))
+}
+func (r *Other) bind(mux *http.ServeMux, pattern string, handler http.HandlerFunc) {
+    audit(pattern)
+}
+func (r *Router) record(mux *http.ServeMux, pattern string, handler http.HandlerFunc) {
+    audit(pattern)
+}
+"#,
+    )
+    .unwrap();
+    let router = r#"
+package example
+import "net/http"
+func (r *Router) routes(mux *http.ServeMux) {
+    const root = "/api/widgets"
+    r.bind(mux, "GET "+root+"/{id}/objects", handler)
+    r.bind(mux, "DELETE "+root+"/{id}/objects", handler)
+    r.grouped(mux, "POST "+root+"/{id}/refresh", "refresh", "writer", true)
+    r.extended(mux, "PUT "+root+"/{id}/edit", "edit", "writer", false, 1, 2)
+    r.wrong(mux, "PATCH "+root+"/{id}/wrong", "DELETE /wrong", "writer", true)
+    r.record(mux, "POST "+root+"/record", handler)
+    audit(mux, "POST "+root+"/audit", handler)
+}
+func (r *Other) routes(mux *http.ServeMux) {
+    r.bind(mux, "POST /api/widgets/other", handler)
+}
+"#;
+    let run = |source: &str| {
+        fs::write(root.join("routes.go"), source).unwrap();
+        fs::write(
+            root.join("api.yaml"),
+            r#"
+openapi: 3.1.0
+paths:
+  /api/widgets/{id}/objects: {get: {}, delete: {}}
+  /api/widgets/{id}/refresh: {post: {}}
+  /api/widgets/{id}/edit: {put: {}}
+"#,
+        )
+        .unwrap();
+        poke()
+            .current_dir(root)
+            .args([
+                "contract",
+                "--openapi",
+                "api.yaml",
+                "--router",
+                "routes.go",
+                "--out",
+                ".",
+            ])
+            .output()
+            .unwrap()
+    };
+    status(&run(router), 0);
+    assert_eq!(report(root, "contract-report.json")["sources"]["router"], 4);
+    for changed in [
+        router.replace(
+            r#"r.bind(mux, "DELETE "+root+"/{id}/objects", handler)"#,
+            "",
+        ),
+        router.replace(r#""DELETE "+root"#, r#""PATCH "+root"#),
+    ] {
+        status(&run(&changed), 1);
+        let result = report(root, "contract-report.json");
+        assert!(
+            result["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["rule"] == "contract_router_openapi_drift"
+                    && finding["endpoint"] == "DELETE /api/widgets/:param/objects")
+        );
+    }
+    status(
+        &run(&router.replace(
+            r#""POST "+root+"/{id}/refresh""#,
+            r#""PATCH "+root+"/{id}/refresh""#,
+        )),
+        1,
+    );
+    let result = report(root, "contract-report.json");
+    assert_eq!(result["findings"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        result["findings"][0]["endpoint"],
+        "PATCH /api/widgets/:param/refresh"
+    );
+    assert_eq!(
+        result["findings"][1]["endpoint"],
+        "POST /api/widgets/:param/refresh"
+    );
+
+    let wrapper = root.join("bind.go");
+    let original = fs::read_to_string(&wrapper).unwrap();
+    fs::write(
+        &wrapper,
+        original.replace(
+            "mux.HandleFunc(pattern, middleware(handler))",
+            "audit(pattern)",
+        ),
+    )
+    .unwrap();
+    status(&run(router), 1);
+    let result = report(root, "contract-report.json");
+    assert_eq!(result["sources"]["router"], 2);
+    assert_eq!(
+        result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["rule"] == "contract_router_openapi_drift")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn contract_explicit_mock_and_filtered_backend_keep_comparison_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("api.yaml"),
+        "openapi: 3.1.0\npaths:\n  /api/items/{id}: {get: {}}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("all.json"),
+        r#"["GET /api/items/{id}","POST /api/items","GET /api/metrics"]"#,
+    )
+    .unwrap();
+    // Select the public listener before giving its inventory to contract.
+    fs::write(
+        root.join("backend.json"),
+        r#"["GET /api/items/{id}","POST /api/items"]"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("poke.toml"),
+        "[contract]\nopenapi = 'api.yaml'\nopenapi_scope = 'partial'\nroutes_json = 'backend.json'\nmock_routes_json = 'mock.json'\napi_ref_from_openapi = true\n",
+    )
+    .unwrap();
+    let run = |mock: &str, extra: &[&str]| {
+        fs::write(root.join("mock.json"), mock).unwrap();
+        poke()
+            .current_dir(root)
+            .args(["contract", "--config", "poke.toml", "--out", "."])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let both = r#"{"routes":[{"method":"GET","path":"/api/items/:item"},"POST /api/items"]}"#;
+    status(
+        &run(
+            both,
+            &["--routes-json", "all.json", "--openapi-scope", "full"],
+        ),
+        1,
+    );
+    status(&run(both, &[]), 0);
+    let clean = report(root, "contract-report.json");
+    assert_eq!(clean["sources"]["routes_json"], 2);
+    assert_eq!(clean["sources"]["mock_routes_json"], 2);
+    assert_eq!(clean["metadata"]["static_sources"], json!([]));
+    assert_eq!(
+        clean["metadata"]["source_inputs"]["mock_routes_json"],
+        "mock.json"
+    );
+    assert_eq!(
+        clean["metadata"]["source_inputs"]["api_ref"],
+        clean["metadata"]["source_inputs"]["openapi"]
+    );
+    let findings = clean["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "contract_apiref_missing");
+    assert_eq!(findings[0]["endpoint"], "POST /api/items");
+
+    status(&run(r#"["POST /api/items"]"#, &[]), 0);
+    let removed = report(root, "contract-report.json");
+    assert!(rule(&removed, "contract_mock_missing"));
+
+    status(
+        &run(r#"["POST /api/items","PATCH /api/items/{id}"]"#, &[]),
+        1,
+    );
+    let changed = report(root, "contract-report.json");
+    assert!(rule(&changed, "contract_mock_orphan"));
+    assert!(rule(&changed, "contract_mock_missing"));
+    assert!(rule(&changed, "contract_apiref_missing"));
+
+    fs::write(
+        root.join("scoped-reference.json"),
+        r#"["GET /api/items/{id}"]"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("reference.ts"),
+        r#"const rows = [["GET", "/api/items/{id}"]];"#,
+    )
+    .unwrap();
+    let reference = |expected| {
+        let output = poke()
+            .current_dir(root)
+            .args([
+                "contract",
+                "--routes-json",
+                "scoped-reference.json",
+                "--api-ref",
+                "reference.ts",
+                "--out",
+                ".",
+            ])
+            .output()
+            .unwrap();
+        status(&output, expected);
+        report(root, "contract-report.json")
+    };
+    assert_eq!(reference(0)["findings"], json!([]));
+    fs::write(
+        root.join("reference.ts"),
+        r#"const rows = ["PATCH /api/items/{id}"];"#,
+    )
+    .unwrap();
+    let scoped = reference(1);
+    assert!(rule(&scoped, "contract_apiref_orphan"));
+    assert!(rule(&scoped, "contract_apiref_missing"));
+    assert_eq!(scoped["findings"].as_array().unwrap().len(), 2);
+
+    let invalid = run(r#"["invalid"]"#, &["--mock-routes-json", "mock.json"]);
+    status(&invalid, 2);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--mock-routes-json entry 1"));
+    fs::write(
+        root.join("mock.ts"),
+        r#"const table = ["GET /api/items/{id}", "POST /api/items"];"#,
+    )
+    .unwrap();
+    status(&run(r#"["invalid"]"#, &["--mock", "mock.ts"]), 0);
+    let override_result = report(root, "contract-report.json");
+    assert_eq!(override_result["sources"]["mock"], 2);
+    assert!(override_result["sources"].get("mock_routes_json").is_none());
+    status(
+        &run(
+            both,
+            &["--mock", "mock.ts", "--mock-routes-json", "mock.json"],
+        ),
+        2,
+    );
+
+    fs::write(root.join("backend.json"), r#"["POST /api/items"]"#).unwrap();
+    status(&run(both, &[]), 1);
+    assert!(rule(
+        &report(root, "contract-report.json"),
+        "contract_router_openapi_drift"
+    ));
+}
+
+#[test]
+fn contract_empty_mock_only_skips_reverse_check_for_static_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("backend.json"),
+        r#"["GET /api/items","POST /other"]"#,
+    )
+    .unwrap();
+    fs::write(root.join("empty.json"), "[]").unwrap();
+    fs::write(root.join("empty.ts"), "const value = 42;").unwrap();
+    fs::write(
+        root.join("reference.ts"),
+        r#"const rows = ["PUT /api/alien"];"#,
+    )
+    .unwrap();
+
+    for (flag, input, skipped) in [
+        ("--mock", "empty.ts", true),
+        ("--mock-routes-json", "empty.json", false),
+    ] {
+        let output = poke()
+            .current_dir(root)
+            .args([
+                "contract",
+                "--routes-json",
+                "backend.json",
+                "--api-ref",
+                "reference.ts",
+                flag,
+                input,
+                "--out",
+                ".",
+            ])
+            .output()
+            .unwrap();
+        status(&output, 1);
+        let result = report(root, "contract-report.json");
+        assert_eq!(result["metadata"]["mock_reverse_check_skipped"], skipped);
+        assert!(rule(&result, "contract_apiref_orphan"));
+        assert!(rule(&result, "contract_apiref_missing"));
+        assert_eq!(rule(&result, "contract_incomplete_source"), skipped);
+        let missing: Vec<_> = result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["rule"] == "contract_mock_missing")
+            .map(|finding| finding["endpoint"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            missing.as_slice(),
+            if skipped {
+                &[][..]
+            } else {
+                &["GET /api/items", "POST /other"]
+            }
+        );
+        let markdown = fs::read_to_string(root.join("contract-report.md")).unwrap();
+        assert_eq!(
+            markdown.contains("Backend-to-mock comparison skipped"),
+            skipped
+        );
+    }
 }

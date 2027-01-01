@@ -17,36 +17,37 @@ enum Entry {
     Object { method: String, path: String },
 }
 
-pub(super) fn read(path: &Path) -> Result<Routes> {
-    parse(&fs::read(path).context("could not read --routes-json file")?)
+pub(super) fn read(path: &Path, flag: &str) -> Result<Routes> {
+    parse(
+        &fs::read(path).with_context(|| format!("could not read {flag} file"))?,
+        flag,
+    )
 }
 
-fn parse(input: &[u8]) -> Result<Routes> {
-    let (Document::Array(entries) | Document::Object { routes: entries }) = serde_json::from_slice(
-        input,
-    )
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "invalid --routes-json: expected an array of routes or an object with a routes array"
-        )
-    })?;
+fn parse(input: &[u8], flag: &str) -> Result<Routes> {
+    let (Document::Array(entries) | Document::Object { routes: entries }) =
+        serde_json::from_slice(input).map_err(|_| {
+            anyhow::anyhow!(
+                "invalid {flag}: expected an array of routes or an object with a routes array"
+            )
+        })?;
     let mut routes = Routes::new();
     for (index, entry) in entries.iter().enumerate() {
         let row = index + 1;
         let (method, path) = match entry {
             Entry::Text(text) => text
                 .split_once(' ')
-                .with_context(|| format!("--routes-json entry {row}: expected METHOD /path"))?,
+                .with_context(|| format!("{flag} entry {row}: expected METHOD /path"))?,
             Entry::Object { method, path } => (method.as_str(), path.as_str()),
         };
         ensure!(
             valid_method(method) && !method.eq_ignore_ascii_case("any"),
-            "--routes-json entry {row}: invalid HTTP method"
+            "{flag} entry {row}: invalid HTTP method"
         );
         let path = path.trim();
         ensure!(
             path.starts_with('/') && !path.chars().any(char::is_whitespace),
-            "--routes-json entry {row}: expected a path starting with / and containing no whitespace"
+            "{flag} entry {row}: expected a path starting with / and containing no whitespace"
         );
         add(&mut routes, method, path);
     }
@@ -62,6 +63,7 @@ mod tests {
         let routes = parse(
             br#"{"routes":["get /api/items/{id}/",
             {"method":"GET","path":"/api/items/:name?full=1"}]}"#,
+            "--routes-json",
         )
         .unwrap();
         assert_eq!(

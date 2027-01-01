@@ -7,10 +7,12 @@ Standalone Rust CLI for browser UI, API contract, HTTP, and Kubernetes verificat
 
 | Module | Files | Key Exported Symbols / Notes |
 |---|---:|---|
-| `src` | 15 | `Browser` (struct), `Cdp` (struct), `Chaos` (struct), `CiOptions` (struct), `Config` (struct), `ContractConfig` (struct), `Cookie` (struct), `FaultAction` (enum), `FaultMethod` (enum), `FaultResult` (struct) (+51) |
-| `src/audit` | 2 | `probe` (fn), `unreached` (fn) |
+| `src` | 17 | `Browser` (struct), `Cdp` (struct), `Chaos` (struct), `CiOptions` (struct), `Config` (struct), `ContractConfig` (struct), `Cookie` (struct), `FaultAction` (enum), `FaultMethod` (enum), `FaultResult` (struct) (+59) |
+| `src/audit` | 3 | `probe` (fn), `unreached` (fn), `unseen_overlays` (fn) |
 | `src/config` | 1 | `validate` (fn) |
-| `src/contract` | 3 | `definitions` (fn), `mock` (fn), `parse` (fn), `parse_mock` (fn), `path_subject` (fn), `read` (fn), `scan` (fn), `subject_prefix` (fn), `ts_path` (fn) |
+| `src/contract` | 3 | `definitions` (fn), `mock` (fn), `parse` (fn), `parse_mock` (fn), `read` (fn), `scan` (fn) |
+| `src/contract/go` | 1 | `FactoryMounts` (struct), `token_id` (fn) |
+| `src/output` | 1 | `Changes` (struct), `compare` (fn), `control_label` (fn), `unmatched_findings` (fn), `write_list` (fn), `write_overlay_changes` (fn) |
 | `src/recon` | 1 | `helm_binary` (fn), `redact_report` (fn), `render` (fn), `set_redactions` (fn) |
 
 ## Module Dependencies
@@ -20,4 +22,6 @@ Standalone Rust CLI for browser UI, API contract, HTTP, and Kubernetes verificat
 | `src/audit` | `src` |
 | `src/config` | `src` |
 | `src/contract` | `src` |
+| `src/contract/go` | `src`, `src/contract` |
+| `src/output` | `src` |
 | `src/recon` | `src` |

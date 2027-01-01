@@ -1,5 +1,6 @@
 mod extra;
 mod interactions;
+mod overlays;
 
 use crate::{
     browser::{self, Browser},
@@ -70,10 +71,7 @@ impl<'a> Case<'a> {
     }
 
     fn push(&mut self, mut finding: Value) {
-        finding["route_id"] = json!(self.route.id);
-        finding["path"] = json!(self.route.path);
-        finding["viewport"] = json!(self.viewport);
-        finding["theme"] = json!(self.theme);
+        self.add_context(&mut finding);
         if let Some(existing) = self.findings.iter_mut().find(|f| {
             f["rule"] == finding["rule"]
                 && f["selector"] == finding["selector"]
@@ -217,6 +215,21 @@ impl<'a> Case<'a> {
         }
     }
 
+    fn inspect_findings(&mut self, findings: &[Value]) {
+        let mut added = Vec::new();
+        for finding in findings {
+            if finding["rule"] == crate::overlay::RULE {
+                let mut finding = finding.clone();
+                self.add_context(&mut finding);
+                added.push(finding);
+            } else {
+                self.push(finding.clone());
+            }
+        }
+        let unseen = overlays::unseen_overlays(&self.findings, &added);
+        self.findings.extend(unseen.into_iter().cloned());
+    }
+
     async fn inspect(&mut self, cdp: &mut Cdp, session: &str, config: &Config) -> Result<Value> {
         let v = cdp
             .eval(
@@ -229,11 +242,11 @@ impl<'a> Case<'a> {
                 ),
             )
             .await?;
-
-        let findings = v["findings"].as_array();
-        for finding in findings.context("missing layout findings")? {
-            self.push(finding.clone());
-        }
+        self.inspect_findings(
+            v["findings"]
+                .as_array()
+                .context("missing layout findings")?,
+        );
         Ok(v["metrics"].clone())
     }
 }
@@ -706,7 +719,13 @@ fn mutation_feedback(result: &Value) -> MutationFeedback {
     feedback
 }
 
-async fn chaos(cdp: &mut Cdp, session: &str, case: &mut Case<'_>, config: &Config) -> Result<()> {
+async fn chaos(
+    cdp: &mut Cdp,
+    session: &str,
+    case: &mut Case<'_>,
+    config: &Config,
+    layout_pages: &[Value],
+) -> Result<()> {
     let route = case.route;
     let Some(settings) = &route.chaos else {
         return Ok(());
@@ -925,16 +944,8 @@ async fn chaos(cdp: &mut Cdp, session: &str, case: &mut Case<'_>, config: &Confi
         let result =
             watch_toasts(cdp, session, point, config.timeouts.toast_window_ms, false).await?;
         let after = cdp.eval(session, &overlays).await?;
-        let before = before
-            .as_array()
-            .context("missing initial overlay findings")?;
-        for finding in after.as_array().context("missing overlay findings")? {
-            if !before.iter().any(|item| {
-                item["selector"] == finding["selector"] && item["actual"] == finding["actual"]
-            }) {
-                case.push(finding.clone());
-            }
-        }
+
+        case.inspect_mutation_overlays(&before, &after, layout_pages)?;
         if result["addedCount"].as_u64().unwrap_or_default() > 1 {
             case.error(
                 "chaos_duplicate_toast",
@@ -1066,11 +1077,6 @@ fn scan_dist(dir: &Path, findings: &mut Vec<Value>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn overlay_key(finding: &Value) -> [String; 5] {
-    ["route_id", "viewport", "theme", "selector", "actual"]
-        .map(|field| finding[field].as_str().unwrap_or_default().to_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -1455,12 +1461,6 @@ pub async fn run(
                 && config.routes.iter().any(|route| route.chaos.is_some())
             {
                 let start = Instant::now();
-                let mut overlays: BTreeSet<_> = report
-                    .findings
-                    .iter()
-                    .filter(|finding| finding["rule"] == "overlay_occlusion")
-                    .map(overlay_key)
-                    .collect();
                 let ctx = context(&mut cdp).await?;
                 if config.setup.is_some() {
                     let (session, target) = cdp.open(&ctx, 1440, 900, "dark", false).await?;
@@ -1483,7 +1483,8 @@ pub async fn run(
                     let mut case = Case::new(route, "1440x900", "dark");
                     let result = match cdp.open(&ctx, 1440, 900, "dark", true).await {
                         Ok((session, target)) => {
-                            let result = chaos(&mut cdp, &session, &mut case, config).await;
+                            let result =
+                                chaos(&mut cdp, &session, &mut case, config, &report.pages).await;
                             case.collect_assets(&cdp, &session);
                             close_target(&mut cdp, &session, &target).await;
                             result
@@ -1496,12 +1497,8 @@ pub async fn run(
                     } else {
                         chaos_checked += 1;
                     }
-                    report
-                        .findings
-                        .extend(case.findings.into_iter().filter(|finding| {
-                            finding["rule"] != "overlay_occlusion"
-                                || overlays.insert(overlay_key(finding))
-                        }));
+                    // The layout pass determines whether this mutation sample is complete.
+                    case.merge_chaos_findings(&mut report.findings, &report.pages);
                 }
                 dispose_context(&mut cdp, &ctx).await?;
                 report.timing_ms.chaos = start.elapsed().as_millis();
@@ -1560,6 +1557,9 @@ pub async fn run(
         .as_ref()
         .map_or_else(Default::default, |setup| setup.redactions());
     redactions.apply(&mut value);
+    for list in ["findings", "suppressed"] {
+        crate::overlay::assign_ids(value[list].as_array_mut().unwrap());
+    }
     if matches!(mode, Mode::Audit { .. } | Mode::Explore { .. }) {
         let report_path = out.join("report.json");
         let sheet = if mode.layout() {
