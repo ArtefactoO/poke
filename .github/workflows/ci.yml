@@ -142,4 +142,27 @@ jobs:
             exit 1
           fi
           export POKE_TEST_CHROME
+          # Wait for the renderer. The DevTools port can open before the first page is ready.
+          python3 - <<'PYTHON'
+          import os, signal, subprocess, tempfile
+
+          signal.signal(signal.SIGTERM, signal.default_int_handler)
+          signal.signal(signal.SIGALRM, signal.default_int_handler)
+          with tempfile.TemporaryDirectory(prefix="poke-chrome.", dir=os.environ["RUNNER_TEMP"]) as profile:
+              with subprocess.Popen([
+                  os.environ["POKE_TEST_CHROME"], "--headless=new", "--disable-field-trial-config",
+                  "--disable-dev-shm-usage", "--disable-breakpad", "--disable-crash-reporter",
+                  "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+                  "--disable-component-update", "--proxy-server=http://127.0.0.1:9",
+                  "--host-resolver-rules=MAP * ~NOTFOUND", f"--user-data-dir={profile}",
+                  "--dump-dom", "about:blank",
+              ], stdout=subprocess.PIPE, start_new_session=True) as chrome:
+                  try:
+                      signal.alarm(20)
+                      if b"<html" not in chrome.stdout.readline():
+                          raise SystemExit("::error::Chrome failed to render about:blank.")
+                  finally:
+                      signal.alarm(0)
+                      os.killpg(chrome.pid, signal.SIGKILL)
+          PYTHON
           cargo test --locked --test browser_regressions -- --ignored --test-threads=2
