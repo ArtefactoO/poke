@@ -11,7 +11,7 @@ pub struct CiOptions {
     #[arg(long, value_enum)]
     annotations: Option<Annotations>,
     #[arg(long)]
-    gitlab_codequality: Option<PathBuf>,
+    pub(crate) gitlab_codequality: Option<PathBuf>,
 }
 
 #[derive(Clone, ValueEnum)]

@@ -1,7 +1,7 @@
 use crate::{
     cdp::Cdp,
     config::{Config, Route, parse_base, route_path},
-    output::{array, escaped, write_file},
+    output::{array, escaped, write_atomic, write_file},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -219,6 +219,7 @@ fn md(value: &str) -> String {
         .replace(']', "&#93;")
         .replace('*', "&#42;")
         .replace('_', "&#95;")
+        .replace('\\', "&#92;")
 }
 
 fn label(value: &Value) -> &str {
@@ -231,35 +232,80 @@ fn names<'a>(page: &'a Value, field: &str, key: Option<&str>) -> impl Iterator<I
         .filter_map(move |entry| key.map_or(entry, |key| &entry[key]).as_str())
 }
 
+#[derive(Serialize)]
+struct Map<'a> {
+    schema_version: u32,
+    target: &'a Value,
+    routes: Vec<Screen<'a>>,
+    coverage: &'a Value,
+    findings: &'a [Value],
+    first_visits: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Screen<'a> {
+    #[serde(flatten)]
+    page: &'a Value,
+    findings_count: usize,
+}
+
 pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
-    let mut pages = array(report, "pages").to_vec();
     let findings = array(report, "findings");
-    for page in &mut pages {
-        page["findings_count"] = json!(
-            findings
-                .iter()
-                .filter(|finding| ["route_id", "viewport", "theme"]
-                    .iter()
-                    .all(|field| finding[field] == page[field]))
-                .count()
-        );
+    fn screen(value: &Value) -> [&str; 3] {
+        ["route_id", "viewport", "theme"].map(|key| label(&value[key]))
     }
-    let map = json!({
-        "schema_version":1, "target":report["target"], "routes":pages,
-        "coverage":report["summary"]["coverage"], "findings":findings,
-        "first_visits":report["first_visits"],
-    });
-    write_file(&out.join("uimap.json"), serde_json::to_vec_pretty(&map)?)?;
-    let mut markdown = format!("# UIMAP · {}\n\n", md(label(&map["target"])));
-    let coverage = &map["coverage"];
+    let mut counts = BTreeMap::new();
+    for finding in findings {
+        *counts.entry(screen(finding)).or_insert(0) += 1;
+    }
+    let map = Map {
+        schema_version: 1,
+        target: &report["target"],
+        routes: array(report, "pages")
+            .iter()
+            .map(|page| Screen {
+                page,
+                findings_count: counts.get(&screen(page)).copied().unwrap_or_default(),
+            })
+            .collect(),
+        coverage: &report["summary"]["coverage"],
+        findings,
+        first_visits: &report["first_visits"],
+        started_at: report
+            .get("scan")
+            .and_then(|_| report["started_at"].as_str()),
+    };
+    let diagram = svg.map(|_| render_svg(&map)).transpose()?;
+    let markdown = render_markdown(&map)?;
+    if let Some((path, diagram)) = svg.zip(diagram) {
+        write_atomic(path, |file| {
+            Ok(std::io::Write::write_all(file, diagram.as_bytes())?)
+        })?;
+    }
+    write_atomic(&out.join("UIMAP.md"), |file| {
+        Ok(std::io::Write::write_all(file, markdown.as_bytes())?)
+    })?;
+    write_atomic(&out.join("uimap.json"), |file| {
+        Ok(serde_json::to_writer_pretty(file, &map)?)
+    })
+}
+
+fn render_markdown(map: &Map<'_>) -> Result<String> {
+    let mut markdown = format!("# UIMAP · {}\n\n", md(label(map.target)));
+    if let Some(started_at) = map.started_at {
+        writeln!(markdown, "Scan started at `{}`\n", md(started_at))?;
+    }
+    let coverage = map.coverage;
     writeln!(
         markdown,
         "{} visits · {} unique screens · {} blocked by a modal\n",
         coverage["total_pages"], coverage["unique_screens"], coverage["blocked_by_modal"]
     )?;
-    if !array(&map, "findings").is_empty() {
+    if !map.findings.is_empty() {
         markdown.push_str("| Rule | Route | Viewport · theme | Details |\n|---|---|---|---|\n");
-        for finding in array(&map, "findings") {
+        for finding in map.findings {
             writeln!(
                 markdown,
                 "| {} | {} | {} · {} | {} |",
@@ -273,20 +319,24 @@ pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
         markdown.push('\n');
     }
     let mut by_route: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for page in &pages {
+    for entry in &map.routes {
         by_route
-            .entry(label(&page["route_id"]))
+            .entry(label(&entry.page["route_id"]))
             .or_default()
-            .push(page);
+            .push(entry);
     }
     for (route, entries) in by_route {
         writeln!(
             markdown,
             "## {} · `{}`\n",
             md(route),
-            md(label(&entries[0]["path"]))
+            md(label(&entries[0].page["path"]))
         )?;
-        for page in entries {
+        for Screen {
+            page,
+            findings_count,
+        } in entries
+        {
             writeln!(
                 markdown,
                 "- **{} · {}** → `{}` · {} requests · {} DOM nodes · {} findings",
@@ -295,7 +345,7 @@ pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
                 md(label(&page["final_url"])),
                 page["request_count"],
                 page["dom_nodes"],
-                page["findings_count"]
+                findings_count
             )?;
             let metrics = &page["metrics"];
             if let (Some(js), Some(css), Some(max_chunk)) = (
@@ -338,8 +388,7 @@ pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
         }
         markdown.push('\n');
     }
-    write_file(&out.join("UIMAP.md"), markdown)?;
-    write_file(svg.unwrap_or(&out.join("uimap.svg")), render_svg(&map)?)
+    Ok(markdown)
 }
 
 fn svg_text(value: &str) -> String {
@@ -369,11 +418,15 @@ fn wrap(text: &str) -> Vec<String> {
     lines
 }
 
-fn render_svg(map: &Value) -> Result<String> {
+fn render_svg(map: &Map<'_>) -> Result<String> {
     const BADGE_LIMIT: usize = 44;
     let mut body = String::new();
     let mut y = 116;
-    for page in array(map, "routes") {
+    for Screen {
+        page,
+        findings_count,
+    } in &map.routes
+    {
         let mut routes = Vec::new();
         routes.extend(wrap(label(&page["path"])));
         routes.extend(wrap(label(&page["final_url"])));
@@ -440,7 +493,7 @@ fn render_svg(map: &Value) -> Result<String> {
                 }
                 _ => format!(
                     "{} requests · {} findings",
-                    page["request_count"], page["findings_count"]
+                    page["request_count"], findings_count
                 ),
             };
             let badge = badge.chars().take(BADGE_LIMIT).collect::<String>();
@@ -463,10 +516,12 @@ fn render_svg(map: &Value) -> Result<String> {
         }
         y += height + 18;
     }
-    let title = svg_text(label(&map["target"]));
+    let title = svg_text(label(map.target));
+    let source = svg_text(map.started_at.unwrap_or_default());
     Ok(format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="1242" height="{y}" viewBox="0 0 1242 {y}" role="img" aria-labelledby="title">
 <title id="title">UI map · {title}</title>
+<desc>{source}</desc>
 <style>text{{font:14px ui-monospace,Menlo,monospace;fill:#25324a}}.heading{{font:bold 17px system-ui;fill:#334d75}}.badge{{font-weight:bold;fill:#164e78}}.card{{fill:white;stroke:#cbd6e5}}</style>
 <rect width="100%" height="100%" fill="#eff3f9"/>
 <text x="24" y="46" style="font:bold 26px system-ui">UI map · {title}</text>
@@ -483,11 +538,20 @@ mod tests {
     use super::*;
     #[test]
     fn svg_contains_columns_connectors_and_escaped_content() {
-        let svg = render_svg(
-            &json!({"target":"A<&", "routes":[{"path":"/<x>", "route_id":"test",
-            "viewport":"360x800","actions":["A & B"], "api_calls":[{"endpoint":"GET /x","count":1}],
-            "request_count":4,"findings_count":1}]}),
-        )
+        let svg = render_svg(&Map {
+            schema_version: 1,
+            target: &json!("A<&"),
+            routes: vec![Screen {
+                page: &json!({"path":"/<x>", "route_id":"test", "viewport":"360x800",
+                    "actions":["A & B"], "api_calls":[{"endpoint":"GET /x","count":1}],
+                    "request_count":4}),
+                findings_count: 1,
+            }],
+            coverage: &Value::Null,
+            findings: &[],
+            first_visits: &Value::Null,
+            started_at: None,
+        })
         .unwrap();
         assert!(svg.contains("xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(

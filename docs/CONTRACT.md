@@ -17,9 +17,12 @@ Browser discovery is shared by `doctor` and browser commands. It checks `--chrom
 poke layout   --config <poke.toml> --out <dir> [--chrome <path>] [--no-axe] [--base-url <url>]
 poke chaos    --config <poke.toml> --out <dir> [--chrome <path>] [--base-url <url>]
 poke run      --config <poke.toml> --out <dir> [--chrome <path>] [--no-axe] [--base-url <url>]
+poke scan     --config <poke.toml> --out <dir> [--svg <path>] [--chrome <path>] [--no-axe]
+              [--base-url <url>] [--timeout-ms <ms>] [--annotations github] [--gitlab-codequality <path>]
 poke sheet    --report <report.json> --out <sheet.html>
 poke summary  --report <report.json-or-diff.json>
 poke map      --config <poke.toml> --out <dir> [--svg <uimap.svg>] [--chrome <path>] [--base-url <url>]
+poke map      --report <report.json> --out <dir> [--svg <path>]
 poke init     --url <url> --out <poke.toml> [--chrome <path>]
 poke explore  --url <url> --out <dir> [--config <poke.toml>] [--max-routes <n>] [--chrome <path>]
 poke baseline --report <report.json> --out <baseline.json>
@@ -47,6 +50,16 @@ Exit codes:
 `baseline` and `diff --baseline` also require a nonempty `pages` array in the audit report. The saved baseline must have a nonempty `pages` array containing only objects. `diff --baseline` exits `1` for regressions, including `page_missing`, or `0` when none are found.
 
 For `summary`, exit `0` means the file was read and summarized, including when a saved audit has errors or incomplete coverage. Exit `2` means the input could not be read or validated. The command performs no audit.
+
+### Combined scan and offline map
+
+`scan` uses the full `run` profile, including setup and first-visit captures, the layout and interaction checks, extra inspectors, configured chaos scenarios, waivers, and CI output. It captures the same-origin navigation links used by live `map` in the initial document before layout interactions. It checks only the configured routes across the configured viewports and themes. UI map findings and metrics can include additional results from `run`. API calls describe the initial document visit, with methods and status codes. The audit keeps the normal separate visits needed for configured interactions and chaos.
+
+A completed `scan` writes `report.json`, `sheet.html`, screenshots, `uimap.json`, and `UIMAP.md`. The report remains schema v1 and adds `scan.pages_expected` and `scan.complete`. Each page records `nav_links` as an array. An empty array confirms that the navigation measurement found no links. A missing field means no compatible measurement exists. `scan` and `map --report` write SVG only when `--svg` is supplied. Live `map --config` retains its default SVG.
+
+`map --report` exports the saved audit locally from the redacted report. It rejects `--config`, `--chrome`, `--base-url` and `--timeout-ms` in that mode. It exits `0` after a successful export, including reports with findings. Incompatible, truncated or fatal audit reports exit `2` before changing the destination. The source report and screenshots are independent of map output. Copied screenshot paths stay relative to the source report directory. `summary`, `sheet`, `baseline`, and `diff` continue to accept complete scan reports, and `contract --uimap` accepts the map. A baseline is written only on explicit request.
+
+After input validation, a new scan retires the previous managed report, sheet, map and SVG destinations in the selected output directory and the explicitly requested SVG and Code Quality paths. A fatal browser run that produces diagnostics can write a new incomplete audit report and sheet without publishing a map. Screenshots have capture-specific paths so a report can never refer to a replacement image from another scan in that directory. Earlier screenshot generations and separately exported files are historical. Concurrent `scan` and offline map exports to the same output directory are rejected while it is in use. The map records the audit start time. Exit status applies to the command invocation, and neither a URL nor a Git revision establishes freshness of the captured server state.
 
 ## 3. `poke.toml` Schema
 
@@ -208,7 +221,7 @@ A change to `actual`, `severity`, or `expected` in a one-to-one match produces o
 
 ### Saved report summary
 
-`summary` accepts a saved v1 browser audit JSON (`layout`, `run`, or `chaos`) or a v1 comparison from `diff --base`. It reads one file and does not resolve screenshot paths, load project configuration, launch Chromium, or access the network. A saved audit with zero checked pages or a fatal route or setup finding is labeled incomplete. For comparisons without saved audit totals, the totals are marked unavailable. A missing screen or comparison without shared screens is reported as a coverage gap. On each side, saved totals must cover all recorded screens and listed findings. Without shared screens, all findings must be accounted for as uncompared. Contradictions exit with code 2.
+`summary` accepts a saved v1 browser audit JSON (`layout`, `run`, `scan`, or `chaos`) or a v1 comparison from `diff --base`. It reads one file and does not resolve screenshot paths, load project configuration, launch Chromium, or access the network. A saved audit with zero checked pages or a fatal route or setup finding is labeled incomplete. For comparisons without saved audit totals, the totals are marked unavailable. A missing screen or comparison without shared screens is reported as a coverage gap. On each side, saved totals must cover all recorded screens and listed findings. Without shared screens, all findings must be accounted for as uncompared. Contradictions exit with code 2.
 
 The text includes occurrence counts by rule and severity, up to eight displayed groups total, and up to two distinct location examples per group. It shows how many occurrences and groups were omitted. Examples use the saved route ID, viewport, theme, selector, and a valid ID when available. It escapes terminal controls, bounds long labels, and shows the path to the full result.
 

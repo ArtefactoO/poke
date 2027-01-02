@@ -12,6 +12,7 @@ mod map;
 mod output;
 mod overlay;
 mod recon;
+mod scan;
 mod setup;
 mod summary;
 
@@ -57,6 +58,17 @@ enum Operation {
         #[arg(long)]
         no_axe: bool,
     },
+    /// Run the full browser audit and record a UI map from the same visits
+    Scan {
+        #[command(flatten)]
+        ci: adoption::CiOptions,
+        #[command(flatten)]
+        flags: BrowserFlags,
+        #[arg(long)]
+        no_axe: bool,
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
     /// Summarize a saved browser report or report comparison
     Summary {
         #[arg(long)]
@@ -69,8 +81,14 @@ enum Operation {
         out: PathBuf,
     },
     Map {
+        #[arg(long, required_unless_present = "report", conflicts_with = "report")]
+        config: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["chrome", "base_url", "timeout_ms"])]
+        report: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
         #[command(flatten)]
-        flags: BrowserFlags,
+        browser: BrowserOptions,
         #[arg(long)]
         svg: Option<PathBuf>,
     },
@@ -122,6 +140,12 @@ struct BrowserFlags {
     config: PathBuf,
     #[arg(long)]
     out: PathBuf,
+    #[command(flatten)]
+    browser: BrowserOptions,
+}
+
+#[derive(Args)]
+struct BrowserOptions {
     #[arg(long)]
     chrome: Option<PathBuf>,
     #[arg(long)]
@@ -142,6 +166,7 @@ async fn execute(cli: Cli) -> Result<u8> {
                 layout: true,
                 chaos: false,
                 no_axe,
+                collect_nav: false,
             },
             None,
             ci,
@@ -152,6 +177,7 @@ async fn execute(cli: Cli) -> Result<u8> {
                 layout: false,
                 chaos: true,
                 no_axe: true,
+                collect_nav: false,
             },
             None,
             ci,
@@ -162,11 +188,46 @@ async fn execute(cli: Cli) -> Result<u8> {
                 layout: true,
                 chaos: true,
                 no_axe,
+                collect_nav: false,
             },
             None,
             ci,
         ),
-        Operation::Map { flags, svg } => (flags, Mode::Map, svg, Default::default()),
+        Operation::Scan {
+            flags,
+            no_axe,
+            svg,
+            ci,
+        } => (
+            flags,
+            Mode::Audit {
+                layout: true,
+                chaos: true,
+                no_axe,
+                collect_nav: true,
+            },
+            svg,
+            ci,
+        ),
+        Operation::Map {
+            config,
+            report,
+            out,
+            browser,
+            svg,
+        } => {
+            if let Some(report) = report {
+                scan::map_report(&report, &out, svg.as_deref())?;
+                return Ok(0);
+            }
+            let svg = svg.or_else(|| Some(out.join("uimap.svg")));
+            let flags = BrowserFlags {
+                config: config.expect("clap requires --config"),
+                out,
+                browser,
+            };
+            (flags, Mode::Map, svg, Default::default())
+        }
         Operation::Summary { report } => {
             summary::run(&report)?;
             return Ok(0);
@@ -234,14 +295,32 @@ async fn execute(cli: Cli) -> Result<u8> {
             return Ok(result_code(&report, fatal));
         }
     };
-    let config = Config::read(&flags.config, flags.base_url)?;
+    let config = Config::read(&flags.config, flags.browser.base_url)?;
     if !matches!(mode, Mode::Map) {
         ensure!(!config.routes.is_empty(), "routes must be nonempty");
     }
-    let max_run_ms = flags.timeout_ms.unwrap_or(config.timeouts.max_run_ms);
+    let max_run_ms = flags
+        .browser
+        .timeout_ms
+        .unwrap_or(config.timeouts.max_run_ms);
     ensure!(max_run_ms > 0, "run timeout must be greater than zero");
-    let (report, fatal) = audit::run(&config, &flags.out, flags.chrome, mode, max_run_ms).await?;
-    if matches!(mode, Mode::Map) {
+    let combined = mode.collects_scan_navigation();
+    let _lock = combined
+        .then(|| {
+            scan::prepare(
+                &flags.out,
+                &flags.config,
+                svg.as_deref(),
+                ci.gitlab_codequality.as_deref(),
+            )
+        })
+        .transpose()?;
+    let (report, fatal) =
+        audit::run(&config, &flags.out, flags.browser.chrome, mode, max_run_ms).await?;
+    if combined && !fatal {
+        scan::validate(&report)?;
+    }
+    if matches!(mode, Mode::Map) || (combined && !fatal) {
         map::write_map(&report, &flags.out, svg.as_deref())?;
     }
     let redactions = config
