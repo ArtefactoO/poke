@@ -1,7 +1,7 @@
 use crate::{
     cdp::Cdp,
     config::{Config, Route, parse_base, route_path},
-    output::{array, escaped, write_atomic, write_file},
+    output::{array, escaped, publish_file, stage_file, write_file},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -279,17 +279,22 @@ pub fn write_map(report: &Value, out: &Path, svg: Option<&Path>) -> Result<()> {
     };
     let diagram = svg.map(|_| render_svg(&map)).transpose()?;
     let markdown = render_markdown(&map)?;
-    if let Some((path, diagram)) = svg.zip(diagram) {
-        write_atomic(path, |file| {
-            Ok(std::io::Write::write_all(file, diagram.as_bytes())?)
-        })?;
-    }
-    write_atomic(&out.join("UIMAP.md"), |file| {
+    let markdown_path = out.join("UIMAP.md");
+    let json_path = out.join("uimap.json");
+    let markdown = stage_file(&markdown_path, |file| {
         Ok(std::io::Write::write_all(file, markdown.as_bytes())?)
     })?;
-    write_atomic(&out.join("uimap.json"), |file| {
+    let json = stage_file(&json_path, |file| {
         Ok(serde_json::to_writer_pretty(file, &map)?)
-    })
+    })?;
+    if let Some((path, diagram)) = svg.zip(diagram) {
+        let diagram = stage_file(path, |file| {
+            Ok(std::io::Write::write_all(file, diagram.as_bytes())?)
+        })?;
+        publish_file(diagram, path)?;
+    }
+    publish_file(markdown, &markdown_path)?;
+    publish_file(json, &json_path)
 }
 
 fn render_markdown(map: &Map<'_>) -> Result<String> {

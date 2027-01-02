@@ -305,18 +305,21 @@ async fn execute(cli: Cli) -> Result<u8> {
         .unwrap_or(config.timeouts.max_run_ms);
     ensure!(max_run_ms > 0, "run timeout must be greater than zero");
     let combined = mode.collects_scan_navigation();
-    let _lock = combined
-        .then(|| {
-            scan::prepare(
-                &flags.out,
-                &flags.config,
-                svg.as_deref(),
-                ci.gitlab_codequality.as_deref(),
-            )
-        })
-        .transpose()?;
-    let (report, fatal) =
-        audit::run(&config, &flags.out, flags.browser.chrome, mode, max_run_ms).await?;
+    let (chrome, _locks) = if combined {
+        let chrome = browser::select(flags.browser.chrome);
+        let locks = scan::prepare(
+            &flags.out,
+            &flags.config,
+            &config,
+            chrome.as_deref().ok(),
+            svg.as_deref(),
+            ci.gitlab_codequality.as_deref(),
+        )?;
+        (Some(chrome?), locks)
+    } else {
+        (flags.browser.chrome, Vec::new())
+    };
+    let (report, fatal) = audit::run(&config, &flags.out, chrome, mode, max_run_ms).await?;
     if combined && !fatal {
         scan::validate(&report)?;
     }
