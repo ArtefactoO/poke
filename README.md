@@ -22,7 +22,7 @@ chmod +x scripts/poke
 
 ```sh
 POKE_VERSION=latest ./scripts/poke --version
-POKE_VERSION=v0.3.0 ./scripts/poke --version
+POKE_VERSION=v0.4.0 ./scripts/poke --version
 ```
 
 2. Проверьте окружение и при необходимости сгенерируйте стартовый `poke.toml`:
@@ -40,10 +40,12 @@ POKE_VERSION=v0.3.0 ./scripts/poke --version
 
 | Команда | Что проверяет | Требует Chromium |
 |---|---|---|
+| `poke scan --config poke.toml --out out` | Полный профиль `run` и карта из тех же посещений | Да |
 | `poke run --config poke.toml --out out` | Полный UI-аудит (`layout` + `chaos` + `axe` + `sheet.html` + метрики бандлов) | Да |
 | `poke layout --config poke.toml --out out` | Геометрия, переполнения, обрезки, тулбары, CSS-слои, перекрытия, `axe` | Да |
 | `poke chaos --config poke.toml --out out` | Ошибки 503/401/500, гонки фильтров, дубли тостов, touch-утечки, фокус при ресайзе | Да |
 | `poke map --config poke.toml --out out --svg out/uimap.svg` | Карта экранов `UIMAP.md`, `uimap.json` и векторная схема `uimap.svg` | Да |
+| `poke map --report out/report.json --out map` | Собирает карту из завершённого отчёта `scan` | Нет |
 | `poke explore --url <url> --out out` | Read-only обход экранов и вкладок в пределах одного origin без мутаций | Да |
 | `poke baseline --report out/report.json --out baseline.json` | Снимок эталонных метрик, чанков и правил для контроля регрессий | Нет |
 | `poke diff --base before --head after --out diff` | Сравнение снимков, DOM и находок двух прогонов | Нет |
@@ -65,6 +67,17 @@ poke summary --report diff/diff.json
 
 Сводка показывает счетчики, группы находок, примеры и путь к полному JSON. Она читает только указанный файл. Код `0` означает, что файл прочитан и сводка сформирована. Ошибки аудита и пробелы покрытия указаны в тексте.
 
+## Аудит и карта за один прогон
+
+```sh
+poke scan --config poke.toml --out out --svg out/uimap.svg
+poke map --report out/report.json --out exported --svg exported/uimap.svg
+```
+
+`scan` записывает `report.json`, `sheet.html`, снимки, `uimap.json` и `UIMAP.md`. Оба вызова создают SVG, когда указан `--svg`. Карта содержит результаты полного профиля `run`, включая находки интерактивных проверок и chaos. Ссылки для карты считываются в начальном документе каждого маршрута из конфига. Аудит по ним не переходит.
+
+Экспорт карты проверяет состав визитов и читает завершённый отчёт с измерениями навигации и работает без Chromium, сервера и конфига. Отчёт и снимки подходят для `summary`, `sheet`, `baseline` и `diff`, карта подходит для `contract --uimap`. Все производные описывают один снимок состояния на момент аудита. Подробности о повторном использовании каталога приведены в [контракте](docs/CONTRACT.md#combined-scan-and-offline-map).
+
 ## Настройки проекта
 
 `map` проверяет все сочетания `viewports` и `themes` из конфига в заданном порядке, как `run`. По умолчанию используются `1440x900` и `360x800` с темой `dark`.
@@ -85,7 +98,7 @@ poke recon --chart deploy/chart -f deploy/values.yaml --namespace staging --out 
 
 ## Интеграция с CI и Git-хуками
 
-Команды `run`, `layout`, `chaos`, `contract`, `api` и `recon` поддерживают флаги CI-вывода с автоматическим маскированием секретов:
+Команды `scan`, `run`, `layout`, `chaos`, `contract`, `api` и `recon` поддерживают флаги CI-вывода с автоматическим маскированием секретов:
 
 - `--annotations github` печатает аннотации `::error` и `::warning` в stdout.
 - `--gitlab-codequality <path>` записывает отчет GitLab Code Quality с детерминированным SHA-256 fingerprint.

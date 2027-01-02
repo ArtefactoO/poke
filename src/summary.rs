@@ -64,7 +64,7 @@ fn screen(page: &Value, fields: [&str; 3]) -> bool {
         .all(|field| page[field].as_str().is_some_and(|text| !text.is_empty()))
 }
 
-fn finding(value: &Value) -> Result<(&str, &str)> {
+pub(crate) fn finding(value: &Value) -> Result<(&str, &str)> {
     let rule = value["rule"]
         .as_str()
         .filter(|rule| !rule.trim().is_empty())
@@ -80,6 +80,15 @@ fn finding(value: &Value) -> Result<(&str, &str)> {
         "invalid finding location"
     );
     Ok((level, rule))
+}
+
+pub(crate) fn finding_counts(summary: &Value, errors: u64, warnings: u64) -> Result<()> {
+    ensure!(
+        count(summary, "errors")? == errors
+            && optional_count(summary, "warnings", warnings)? == warnings,
+        "inconsistent audit counters"
+    );
+    Ok(())
 }
 
 fn audit(report: &Value, out: &mut String) -> Result<()> {
@@ -101,13 +110,10 @@ fn audit(report: &Value, out: &mut String) -> Result<()> {
     let summary = &report["summary"];
     let checked = optional_count(summary, "pages_checked", pages.len() as u64)?;
     ensure!(
-        checked >= pages.len() as u64
-            && (checked > 0 || summary.get("pages_checked").is_some())
-            && count(summary, "errors")? == groups.errors as u64
-            && optional_count(summary, "warnings", groups.warnings() as u64)?
-                == groups.warnings() as u64,
+        checked >= pages.len() as u64 && (checked > 0 || summary.get("pages_checked").is_some()),
         "inconsistent audit counters"
     );
+    finding_counts(summary, groups.errors as u64, groups.warnings() as u64)?;
     let suppressed = optional_count(
         summary,
         "suppressed",

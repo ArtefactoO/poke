@@ -114,6 +114,31 @@ pub fn write_file(out: &Path, data: impl AsRef<[u8]>) -> Result<()> {
     Ok(())
 }
 
+pub fn write_atomic(out: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+    publish_file(stage_file(out, write)?, out)
+}
+
+pub fn stage_file(
+    out: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<tempfile::NamedTempFile> {
+    ensure!(!out.is_dir(), "output is a directory: {}", out.display());
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    write(file.as_file_mut())?;
+    Ok(file)
+}
+
+pub fn publish_file(file: tempfile::NamedTempFile, out: &Path) -> Result<()> {
+    file.persist(out)
+        .with_context(|| format!("write {}", out.display()))?;
+    Ok(())
+}
+
 pub fn write_html(out: &Path, body: &str) -> Result<()> {
     write_file(out, format!("{body}</main></html>"))
 }

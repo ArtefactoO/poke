@@ -1,3 +1,4 @@
+mod artifacts;
 mod extra;
 mod interactions;
 mod overlays;
@@ -1085,6 +1086,7 @@ pub enum Mode {
         layout: bool,
         chaos: bool,
         no_axe: bool,
+        collect_nav: bool,
     },
     Map,
     Init,
@@ -1094,6 +1096,16 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn collects_scan_navigation(self) -> bool {
+        matches!(
+            self,
+            Self::Audit {
+                collect_nav: true,
+                ..
+            }
+        )
+    }
+
     fn layout(self) -> bool {
         matches!(
             self,
@@ -1152,16 +1164,22 @@ async fn setup_context(
     theme: &str,
     suffix: &str,
     read_only: bool,
+    scan: bool,
 ) -> Result<()> {
     let Some(setup_config) = &config.setup else {
         return Ok(());
     };
     let shot = setup_config.capture_first_visit.then(|| {
-        setup_config.redactions().screenshot_name(format!(
+        let prefix = if scan { "first-visits/" } else { "" };
+        let name = setup_config.redactions().screenshot_name(format!(
             "screenshots/first-visit{suffix}__{viewport}__{theme}.png"
-        ))
+        ));
+        format!("{prefix}{name}")
     });
     let path = shot.as_ref().map(|name| out.join(name));
+    if scan && let Some(parent) = path.as_deref().and_then(Path::parent) {
+        fs::create_dir_all(parent)?;
+    }
     let result = setup::apply(
         cdp,
         session,
@@ -1192,6 +1210,9 @@ pub async fn run(
     max_run_ms: u64,
 ) -> Result<(Value, bool)> {
     let started = Instant::now();
+    let scan = mode.collects_scan_navigation();
+    let capture = scan.then(|| artifacts::capture_dir(out)).transpose()?;
+    let shots = capture.as_ref().map_or(out, |dir| dir.path());
     let started_at = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let chrome = browser::discover(chrome)?;
     let budget = Duration::from_millis(config.timeouts.step_timeout_ms);
@@ -1234,7 +1255,7 @@ pub async fn run(
             .as_ref()
             .is_some_and(|setup| setup.capture_first_visit)
     {
-        fs::create_dir_all(out.join("screenshots"))?;
+        fs::create_dir_all(shots.join("screenshots"))?;
     }
     let mut fatal = false;
     let mut chaos_checked = 0;
@@ -1270,12 +1291,13 @@ pub async fn run(
                                 &mut cdp,
                                 &session,
                                 config,
-                                out,
+                                shots,
                                 &mut report,
                                 viewport,
                                 theme,
                                 "",
                                 explore,
+                                scan,
                             )
                             .await;
                             if let Err(error) = result {
@@ -1325,11 +1347,12 @@ pub async fn run(
                                             .await?
                                     };
                                     let mut page = page_snapshot(&mut cdp, &session, &case).await?;
-                                    if status.is_none()
-                                        && matches!(
-                                            mode,
-                                            Mode::Map | Mode::Init | Mode::Explore { .. }
-                                        )
+                                    if scan
+                                        || (status.is_none()
+                                            && matches!(
+                                                mode,
+                                                Mode::Map | Mode::Init | Mode::Explore { .. }
+                                            ))
                                     {
                                         page["nav_links"] =
                                             crate::map::links(&mut cdp, &session, explore).await?;
@@ -1351,7 +1374,7 @@ pub async fn run(
                                         );
                                         if mode.layout() {
                                             let result = layout(
-                                                &mut cdp, &session, &mut case, config, out,
+                                                &mut cdp, &session, &mut case, config, shots,
                                                 &mut page, status, no_axe, mode,
                                             )
                                             .await;
@@ -1412,7 +1435,7 @@ pub async fn run(
                                                         &session,
                                                         &mut tab_case,
                                                         config,
-                                                        out,
+                                                        shots,
                                                         &mut page,
                                                         None,
                                                         false,
@@ -1468,12 +1491,13 @@ pub async fn run(
                         &mut cdp,
                         &session,
                         config,
-                        out,
+                        shots,
                         &mut report,
                         "1440x900",
                         "dark",
                         "-chaos",
                         false,
+                        scan,
                     )
                     .await;
                     close_target(&mut cdp, &session, &target).await;
@@ -1551,49 +1575,7 @@ pub async fn run(
             report.summary.rules_triggered.insert(rule.to_owned());
         }
     }
-    let mut value = serde_json::to_value(&report)?;
-    let redactions = config
-        .setup
-        .as_ref()
-        .map_or_else(Default::default, |setup| setup.redactions());
-    redactions.apply(&mut value);
-    for list in ["findings", "suppressed"] {
-        crate::overlay::assign_ids(value[list].as_array_mut().unwrap());
-    }
-    if matches!(mode, Mode::Audit { .. } | Mode::Explore { .. }) {
-        let report_path = out.join("report.json");
-        let sheet = if mode.layout() {
-            let start = Instant::now();
-            let result = crate::output::write_sheet(&value, &report_path, &out.join("sheet.html"));
-            value["timing_ms"]["sheet"] = json!(start.elapsed().as_millis());
-            result
-        } else {
-            Ok(())
-        };
-        value["timing_ms"]["total"] = json!(started.elapsed().as_millis());
-        fs::write(report_path, serde_json::to_vec_pretty(&value)?)?;
-        sheet?;
-    }
-    if fatal {
-        for finding in value["findings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|finding| {
-                matches!(
-                    finding["rule"].as_str(),
-                    Some("route_timeout" | "route_error" | "setup_error")
-                )
-            })
-        {
-            eprintln!(
-                "poke: {}: {}",
-                finding["route_id"],
-                finding["actual"].as_str().unwrap_or_default()
-            );
-        }
-    }
-    Ok((value, fatal))
+    artifacts::finish(report, config, out, mode, started, capture, fatal)
 }
 
 fn screen_key(page: &Value) -> (String, String) {

@@ -3161,7 +3161,7 @@ fn map_covers_the_configured_profile_in_order() {
     });
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("poke.toml");
-    let p = |name| dir.path().join(name).to_str().unwrap().to_owned();
+    let p = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
     let long_route = "documents-pending-approval-overview";
     for (viewports, themes) in [
         (&["1300x800"][..], &["light"][..]),
@@ -3239,6 +3239,84 @@ path = "/next"
         }
         assert_eq!(map["coverage"], run["summary"]["coverage"]);
         assert_eq!(map["coverage"]["total_pages"], expected.len());
+        let svg = p("scan/uimap.svg");
+        run_cli(
+            &[
+                &["scan", "--no-axe"][..],
+                &args,
+                &[&p("scan"), "--svg", &svg],
+            ]
+            .concat(),
+            0,
+        );
+        let report = read_json(p("scan/report.json"));
+        assert_eq!(report["scan"]["pages_expected"], expected.len());
+        assert_eq!(report["summary"], run["summary"]);
+        for (page, mapped) in report["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(map["routes"].as_array().unwrap())
+        {
+            for field in [
+                "path",
+                "viewport",
+                "theme",
+                "headings",
+                "nav_links",
+                "api_calls",
+            ] {
+                assert_eq!(page[field], mapped[field], "{field}");
+            }
+            assert!(
+                dir.path()
+                    .join("scan")
+                    .join(page["screenshot"].as_str().unwrap())
+                    .is_file()
+            );
+        }
+        run_cli(
+            &[
+                "map",
+                "--report",
+                &p("scan/report.json"),
+                "--out",
+                &p("offline"),
+                "--svg",
+                &p("offline/uimap.svg"),
+            ],
+            0,
+        );
+        for name in ["uimap.json", "UIMAP.md", "uimap.svg"] {
+            assert_eq!(
+                fs::read(p(&format!("scan/{name}"))).unwrap(),
+                fs::read(p(&format!("offline/{name}"))).unwrap()
+            );
+        }
+        let mut incomplete = report;
+        incomplete["pages"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("nav_links");
+        fs::write(
+            p("incomplete.json"),
+            serde_json::to_vec(&incomplete).unwrap(),
+        )
+        .unwrap();
+        run_cli(
+            &[
+                "map",
+                "--report",
+                &p("incomplete.json"),
+                "--out",
+                &p("offline"),
+            ],
+            2,
+        );
+        assert_eq!(
+            read_json(p("offline/uimap.json")),
+            read_json(p("scan/uimap.json"))
+        );
     }
 }
 

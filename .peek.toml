@@ -39,7 +39,7 @@ strict_ratchet = true
 
 [arch_lint.file_size.allow_max]
 "src/api.rs" = 678
-"src/audit.rs" = 1733
+"src/audit.rs" = 1715
 "src/cdp.rs" = 1866
 "src/config.rs" = 805
 "src/contract.rs" = 876

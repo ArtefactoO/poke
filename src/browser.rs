@@ -98,6 +98,11 @@ pub fn is_shell(path: &Path) -> bool {
 }
 
 pub fn discover(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    let path = select(explicit)?;
+    fs::canonicalize(&path).with_context(|| format!("Chrome path {}", path.display()))
+}
+
+pub fn select(explicit: Option<PathBuf>) -> Result<PathBuf> {
     let path = explicit.or_else(|| {
         ["POKE_CHROME", "CHROME_BIN", "CHROME"]
             .into_iter()
@@ -106,7 +111,7 @@ pub fn discover(explicit: Option<PathBuf>) -> Result<PathBuf> {
             .map(PathBuf::from)
     });
     if let Some(path) = path {
-        return fs::canonicalize(&path).with_context(|| format!("Chrome path {}", path.display()));
+        return Ok(path);
     }
     let mut candidates = Vec::new();
     if let Some(home) = env::var_os("HOME") {
@@ -162,7 +167,7 @@ pub fn discover(explicit: Option<PathBuf>) -> Result<PathBuf> {
     }
     for path in candidates {
         if path.is_file() {
-            return Ok(fs::canonicalize(path)?);
+            return Ok(path);
         }
     }
     bail!("Chromium not found; pass --chrome")
