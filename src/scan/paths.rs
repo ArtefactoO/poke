@@ -91,8 +91,26 @@ fn same_path(left: &Path, right: &Path) -> bool {
         .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes())
 }
 
+fn in_screenshot_generation(path: &Path) -> bool {
+    path.ancestors().any(|entry| {
+        entry
+            .file_name()
+            .and_then(|name| name.as_encoded_bytes().get(..b"scan-".len()))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"scan-"))
+            && entry
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("screenshots"))
+    })
+}
+
 fn output(paths: &mut Vec<FilePath>, path: &Path) -> Result<()> {
     let path = FilePath::new(path)?;
+    ensure!(
+        !in_screenshot_generation(&path.path) && !in_screenshot_generation(&path.resolved),
+        "output is inside a scan screenshot generation: {}",
+        path.path.display()
+    );
     ensure!(
         !path.path.is_dir(),
         "output is a directory: {}",
@@ -236,6 +254,22 @@ pub fn prepare(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn reserves_screenshot_generations_for_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "previous/screenshots/scan-fixture/map.svg",
+            "previous/screenshots/scan-fixture/screenshots/quality.json",
+        ] {
+            assert!(output(&mut Vec::new(), &root.join(path)).is_err(), "{path}");
+        }
+        for path in ["external/map.svg", "external/quality.json"] {
+            assert!(output(&mut Vec::new(), &root.join(path)).is_ok(), "{path}");
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
 
     #[test]
     fn rejects_output_aliases_to_inputs_before_retirement() {
