@@ -22,7 +22,7 @@ chmod +x scripts/poke
 
 ```sh
 POKE_VERSION=latest ./scripts/poke --version
-POKE_VERSION=v0.3.0 ./scripts/poke --version
+POKE_VERSION=v0.4.0 ./scripts/poke --version
 ```
 
 2. Проверьте окружение и при необходимости сгенерируйте стартовый `poke.toml`:

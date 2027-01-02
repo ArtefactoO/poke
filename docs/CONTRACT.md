@@ -1,4 +1,4 @@
-# Poke 0.3.0 — CLI Contract & Report Schema
+# Poke 0.4.0 — CLI Contract & Report Schema
 
 ## 1. Architecture & Embedded Inspectors
 
