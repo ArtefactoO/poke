@@ -7,7 +7,7 @@ Standalone Rust CLI for browser UI, API contract, HTTP, and Kubernetes verificat
 
 | Module | Files | Key Exported Symbols / Notes |
 |---|---:|---|
-| `src` | 18 | `Browser` (struct), `Cdp` (struct), `Chaos` (struct), `CiOptions` (struct), `Config` (struct), `ContractConfig` (struct), `Cookie` (struct), `FaultAction` (enum), `FaultMethod` (enum), `FaultResult` (struct) (+65) |
+| `src` | 18 | `Browser` (struct), `Cdp` (struct), `Chaos` (struct), `CiOptions` (struct), `Config` (struct), `ContractConfig` (struct), `Cookie` (struct), `FaultAction` (enum), `FaultMethod` (enum), `FaultResult` (struct) (+67) |
 | `src/audit` | 4 | `capture_dir` (fn), `finish` (fn), `probe` (fn), `unreached` (fn), `unseen_overlays` (fn) |
 | `src/config` | 1 | `validate` (fn) |
 | `src/contract` | 3 | `definitions` (fn), `mock` (fn), `parse` (fn), `parse_mock` (fn), `read` (fn), `scan` (fn) |

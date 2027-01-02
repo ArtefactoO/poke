@@ -46,6 +46,11 @@ pub(super) fn finish(
         value["scan"] = json!({
             "pages_expected": config.routes.len() * config.viewports.len() * config.themes.len(),
             "complete": !fatal,
+            "profile": {
+                "route_id": config.routes.iter().map(|route| &route.id).collect::<Vec<_>>(),
+                "viewport": config.viewports,
+                "theme": config.themes,
+            },
         });
     }
     let redactions = config
