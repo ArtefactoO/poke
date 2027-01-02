@@ -3,21 +3,40 @@
 set -eu
 
 POKE_REPO="${POKE_REPO:-ArtefactoO/poke}"
-POKE_VERSION="${POKE_VERSION:-v0.2.0}"
+POKE_VERSION="${POKE_VERSION:-v0.3.0}"
 case "$POKE_VERSION" in
   *[!A-Za-z0-9.-]*) echo "poke wrapper: invalid POKE_VERSION" >&2; exit 1 ;;
 esac
 case "$POKE_REPO" in
   *[!A-Za-z0-9._/-]*|./*|../*|*/.|*/..) echo "poke wrapper: invalid POKE_REPO" >&2; exit 1 ;;
 esac
-if ! printf '%s\n' "$POKE_VERSION" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
-  echo "poke wrapper: invalid POKE_VERSION" >&2
-  exit 1
-fi
 if ! printf '%s\n' "$POKE_REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
   echo "poke wrapper: invalid POKE_REPO" >&2
   exit 1
 fi
+
+if [ "$POKE_VERSION" = latest ]; then
+  releases_url="https://github.com/${POKE_REPO}/releases"
+  # Keep trailing newlines in the response so validation covers the whole URL.
+  if ! redirect="$(curl -q -fsSI -o /dev/null -w '%{redirect_url}' "${releases_url}/latest" && printf '.')"; then
+    echo "poke wrapper: could not resolve latest release for ${POKE_REPO}" >&2
+    exit 1
+  fi
+  redirect="${redirect%.}"
+  POKE_VERSION="${redirect#"${releases_url}/tag/"}"
+  case "$POKE_VERSION" in
+    *[!v0123456789.]*) POKE_VERSION= ;;
+  esac
+  if [ "$redirect" != "${releases_url}/tag/${POKE_VERSION}" ] ||
+    ! printf '%s\n' "$POKE_VERSION" | LC_ALL=C grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "poke wrapper: invalid latest release redirect for ${POKE_REPO}" >&2
+    exit 1
+  fi
+elif ! printf '%s\n' "$POKE_VERSION" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+  echo "poke wrapper: invalid POKE_VERSION" >&2
+  exit 1
+fi
+
 # Escape underscores in components so the separator is unambiguous.
 cache_repo="$(printf '%s' "$POKE_REPO" | sed 's/_/%5F/g; s|/|__|')"
 

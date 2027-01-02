@@ -8,15 +8,22 @@
 
 ## Подключение к репозиторию
 
-1. Скопируйте обертку `wrapper/poke` в проект:
+1. Один раз скопируйте обертку из текущего стабильного выпуска в проект.
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/poke/v0.2.0/wrapper/poke -o scripts/poke
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/poke/refs/tags/latest/wrapper/poke -o scripts/poke
 chmod +x scripts/poke
 ```
 
 Обертка сама скачивает бинарник нужной платформы (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) в `~/.cache/poke/` и проверяет контрольную сумму по `SHA256SUMS.txt`.
+
+По умолчанию обертка запускает версию, закрепленную в скачанной копии. Явный тег позволяет выбрать другую фиксированную версию. В режиме `POKE_VERSION=latest` обертка при каждом вызове узнает текущий стабильный выпуск на GitHub и использует кеш этого тега. Поэтому даже с заполненным кешем этот режим требует доступа к GitHub.
+
+```sh
+POKE_VERSION=latest ./scripts/poke --version
+POKE_VERSION=v0.3.0 ./scripts/poke --version
+```
 
 2. Проверьте окружение и при необходимости сгенерируйте стартовый `poke.toml`:
 

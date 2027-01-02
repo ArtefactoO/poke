@@ -199,20 +199,73 @@ jobs:
             test -s "poke-$target.tar.gz"
           done
           sha256sum "$@" > SHA256SUMS.txt
+      - name: Check release state
+        id: release_state
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          publish=$(gh api "$repo/releases?per_page=100" --paginate |
+            jq -rse --arg tag "$RELEASE_TAG" --args '
+              if length == 0 or any(.[]; type != "array") or any(.[][]; (.tag_name | type) != "string")
+              then error("invalid release listing") else . end
+              | [.[][] | select(.tag_name == $tag)]
+              | if length > 1 then error("multiple releases for \($tag)") else .[0] end
+              | if . == null or (.draft == true and .prerelease == false and .published_at == null) then "true"
+                elif .draft == false and .prerelease == false
+                  and (.published_at | type == "string" and length > 0)
+                  and ($ARGS.positional - [.assets[] | select(.state == "uploaded") | .name] | length == 0)
+                then "false"
+                else error("invalid or incomplete release for \($tag)")
+                end
+            ' poke-*.tar.gz SHA256SUMS.txt)
+          sha=$(gh api "$repo/commits/refs/tags/$RELEASE_TAG" --jq '.sha')
+          if [[ "$sha" != "$RELEASE_SHA" ]]; then
+            echo "Release tag $RELEASE_TAG no longer points to $RELEASE_SHA" >&2
+            exit 1
+          fi
+          printf 'publish=%s\n' "$publish" >> "$GITHUB_OUTPUT"
       - name: Publish GitHub Release
-        if: github.event_name == 'push'
+        if: steps.release_state.outputs.publish == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
+          target_commitish: ${{ needs.verify.outputs.sha }}
+          make_latest: legacy
           files: |
             artifacts/poke-*.tar.gz
             artifacts/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
-      - name: Create GitHub Release for existing tag
-        if: github.event_name == 'workflow_dispatch'
+      - name: Advance latest Git tag
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes artifacts/poke-*.tar.gz artifacts/SHA256SUMS.txt
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          # GitHub can still return the previous release just after publication.
+          for attempt in {1..7}; do
+            latest=$(gh api "$repo/releases/latest" --jq '.tag_name // error("missing latest release tag")')
+            if [[ "$latest" == "$RELEASE_TAG" ]]; then break; fi
+            if [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+              [[ "$(printf '%s\n' "$latest" "$RELEASE_TAG" | sort -V | tail -1)" == "$latest" ]]; then
+              echo "Newer release $latest already published, skipping $RELEASE_TAG"
+              exit 0
+            fi
+            if (( attempt == 7 )); then
+              echo "Expected $RELEASE_TAG, GitHub still reports $latest" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
+          current=$(gh api "$repo/git/matching-refs/tags/latest" --jq '.[] | select(.ref == "refs/tags/latest") | .object.sha')
+          if [[ -z "$current" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref=refs/tags/latest -f sha="$RELEASE_SHA" --silent
+          elif [[ "$current" != "$RELEASE_SHA" ]]; then
+            gh api --method PATCH "$repo/git/refs/tags/latest" -f sha="$RELEASE_SHA" -F force=false --silent
+          fi

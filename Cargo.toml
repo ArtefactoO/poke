@@ -1,6 +1,6 @@
 [package]
 name = "poke"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Zero-dependency Rust CLI for full-stack UI, API contract, HTTP, and Kubernetes verification"
